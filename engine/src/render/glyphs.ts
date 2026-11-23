@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { FontTable } from '../fonts.ts'
+import { fontFileForPdf, type FontTable } from '../fonts.ts'
 import { type Doc, textUnits } from '../model.ts'
 import { findItem, type Profile } from '../profile.ts'
 
@@ -125,7 +125,7 @@ export function aliasFaces(fonts: FontTable, aliases: Readonly<Record<string, re
     for (const alias of new Set([name, ...(aliases[name] ?? [])])) {
       if (skip.has(alias)) continue
       const fam = JSON.stringify(alias)
-      const face = (file: string, weight: number, style: string) => `@font-face{font-family:${fam};src:url("${pathToFileURL(file).href}");font-weight:${weight};font-style:${style}${range}}`
+      const face = (file: string, weight: number, style: string) => `@font-face{font-family:${fam};src:url("${pathToFileURL(fontFileForPdf(file)).href}");font-weight:${weight};font-style:${style}${range}}`
       out.push(face(files.regular, 400, 'normal'))
       if (files.bold) out.push(face(files.bold, 700, 'normal'))
       if (files.italic) out.push(face(files.italic, 400, 'italic'))

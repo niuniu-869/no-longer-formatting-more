@@ -37,7 +37,7 @@ import { type ChildFailure, pooledFanout, type RunOne } from './fanout.ts'
 import { SlotPool } from './pool.ts'
 
 export const name = 'nlfm-agent'
-export const inject = ['tools', 'systemPrompt', 'workflowEngine', 'sessionProjections', 'workingDirectory', PROGRESS_SERVICE, STATE_SERVICE]
+export const inject = ['tools', 'systemPrompt', 'workflowEngine', PROGRESS_SERVICE, STATE_SERVICE]
 
 export interface Config {
   mode: Mode
@@ -239,8 +239,40 @@ export function intakeFormat(intake: Intake | undefined, ups: readonly Upload[])
 export function apply(ctx: Context, config: Config): void {
   const bus = ctx.get(PROGRESS_SERVICE) as ProgressBus
   const store = ctx.get(STATE_SERVICE) as StateStore
-  const projections = ctx.get('sessionProjections') as unknown as Projections
-  const workingDirectory = ctx.get('workingDirectory') as unknown as WorkingDirectory
+  const getOptionalSvc = <T>(serviceName: string): T | undefined => {
+    try {
+      return (ctx as unknown as { get?: (k: string) => unknown }).get?.(serviceName) as T | undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * 兼容不同 dsh 版本获取会话工作目录：
+   * - dsh >= 0.2.1-rc.1 提供宿主 `workingDirectory` 服务；
+   * - dsh 0.2.0.x 无 `workingDirectory` 服务（若写进静态 inject 会令 preset 卡在 waiting for workingDirectory），回退读 session.header.cwd 或进程目录。
+   */
+  async function resolveAgentCwd(agent: Agent, signal?: AbortSignal): Promise<string> {
+    const wd = getOptionalSvc<WorkingDirectory>('workingDirectory')
+    if (wd && typeof wd.ensure === 'function') {
+      return wd.ensure(agent, signal)
+    }
+    const proj = getOptionalSvc<Projections>('sessionProjections')
+    const projected = (() => {
+      try {
+        return proj?.stateOf?.(agent.session, 'workingDirectory')
+      } catch {
+        return undefined
+      }
+    })()
+    const header = (agent.session as unknown as { header?: { cwd?: string; workingDirectory?: string } })?.header
+    for (const cand of [projected, header?.cwd, header?.workingDirectory]) {
+      if (typeof cand === 'string' && isAbsolute(cand) && (await stat(cand).catch(() => undefined))?.isDirectory()) {
+        return cand
+      }
+    }
+    return process.cwd()
+  }
 
   let profiles: readonly ProfileInfo[] = []
   engine().then((e) => {
@@ -275,16 +307,23 @@ export function apply(ctx: Context, config: Config): void {
     if (!agent) throw new Error('要在agent会话里调用')
     if (isChildAgent(agent)) throw new Error('子agent不能用排版员的工具')
     const session = String(agent.session.id)
-    const cwd = await workingDirectory.ensure(agent, exec.signal)
+    const cwd = await resolveAgentCwd(agent, exec.signal)
     const dir = join(cwd, '.nlfm', session)
     const nlfm = join(cwd, 'nlfm')
     const autoFonts = join(dir, 'auto-fonts')
+    const engineCli = join(engineRoot(), 'bin/nlfm')
     await writeFile(
       nlfm,
-      `#!/usr/bin/env sh\nif [ -z "\${NLFM_FONTS:-}" ] && [ -d "${autoFonts}" ]; then\n  export NLFM_FONTS="${autoFonts}"\nfi\nexec node "${join(engineRoot(), 'bin/nlfm')}" "$@"\n`,
+      `#!/usr/bin/env sh\nif [ -z "\${NLFM_FONTS:-}" ] && [ -d "${autoFonts}" ]; then\n  export NLFM_FONTS="${autoFonts}"\nfi\nexec node "${engineCli}" "$@"\n`,
       { mode: 0o755 },
     ).catch(() => undefined)
     await chmod(nlfm, 0o755).catch(() => undefined)
+    if (process.platform === 'win32') {
+      await writeFile(
+        `${nlfm}.cmd`,
+        `@echo off\r\nif "%NLFM_FONTS%"=="" if exist "${autoFonts}" set "NLFM_FONTS=${autoFonts}"\r\nnode "${engineCli}" %*\r\n`,
+      ).catch(() => undefined)
+    }
     store.setDir(session, dir)
     const existing = store.get(session)
     if (!existing) {
@@ -501,7 +540,8 @@ export function apply(ctx: Context, config: Config): void {
   const pending = new WeakMap<object, { session: { append(type: string, data: unknown): void }; turn: number; files: { path: string; description?: string }[] }>()
   function present(w: Work, exec: ToolExecution, agent: Agent, files: { path: string; description?: string }[]): void {
     w.state.apply({ op: 'set', fields: { delivered: files.map((f) => basename(f.path)) } })
-    const boundary = projections.stateOf(agent.session, 'turnBoundary') as TurnBoundary | undefined
+    const projections = getOptionalSvc<Projections>('sessionProjections')
+    const boundary = projections?.stateOf?.(agent.session, 'turnBoundary') as TurnBoundary | undefined
     if (!boundary || boundary.openTurnStartSeq === null || !files.length) return
     pending.set(exec, { session: agent.session as never, turn: boundary.lastTurn, files })
   }

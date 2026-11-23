@@ -128,8 +128,9 @@ describe('第 1 项：读入的子 agent 先排上队，拆格式再派（拆格
     const w = work('prepare-order', 'auto', fanout, fanout)
     await prepare(w, { path: path.resolve(import.meta.dirname, '../../engine/fixtures/sample/sample.docx'), name: 'sample.docx' }, { spec: SPEC_FILE })
     await formatJobOf(w)?.done
-    expect(order[0]).toBe('read')
-    expect(order.indexOf('format')).toBeGreaterThan(order.indexOf('read'))
+    const nonFonts = order.filter((r) => r !== 'fonts')
+    expect(nonFonts[0]).toBe('read')
+    expect(nonFonts.indexOf('format')).toBeGreaterThan(nonFonts.indexOf('read'))
   }, 60_000)
 })
 

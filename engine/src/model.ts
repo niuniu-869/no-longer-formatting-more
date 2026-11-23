@@ -473,6 +473,9 @@ export function normText(s: string): string {
     .filter((ch) => !/[\s ​-‍⁠　﻿]/u.test(ch))
     .map((ch) => {
       const cp = ch.codePointAt(0)!
+      // 部分 CJK 字库（如 FandolSong）将列表圆点 U+2022（•）与间隔号 U+00B7（·）/U+30FB（・）映射到同一字形，
+      // Chromium/Skia 子集化 PDF 时在 ToUnicode 中写回 U+00B7
+      if (cp === 0x2022 || cp === 0x2219 || cp === 0x30fb) return '\u00b7'
       if (cp >= 0x2e80 && cp <= 0x2fd5) {
         const folded = ch.normalize('NFKC')
         return [...folded].length === 1 && /^\p{Script=Han}$/u.test(folded) ? folded : ch

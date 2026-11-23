@@ -557,6 +557,8 @@ export function wordToBaselines(
     if (c.metric === 'gap' || c.metric === 'pitch' || c.metric === 'position' || c.metric === 'last-baseline' || c.metric === 'lines-per-page') {
       const v = c.metric === 'lines-per-page' ? it.value : e.itemPt(it)
       if (v !== undefined) (c as { target: number }).target = r2(v)
+    } else if (c.metric === 'indent' && (it.unit === '字符' || it.unit === '字')) {
+      ;(c as { target: number }).target = r2(it.value * mo.sizeOf(it.part, it.slot))
     }
   }
   return items

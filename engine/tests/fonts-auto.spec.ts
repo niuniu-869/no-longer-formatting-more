@@ -5,8 +5,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { discoverLocalFonts, FONT_SLOTS, fontTableFromDir, inspectFontFile, stageFontDir } from '../src/fonts.ts'
+import { discoverLocalFonts, FONT_SLOTS, fontFileForPdf, fontTableFromDir, inspectFontFile, stageFontDir, stripDuplicateKangxiCmap } from '../src/fonts.ts'
 import { normText } from '../src/model.ts'
+import { fontCoverage } from '../src/render/glyphs.ts'
 import { strayFonts } from '../src/render/index.ts'
 
 const BIN = path.resolve(import.meta.dirname, '../bin/nlfm')
@@ -310,5 +311,102 @@ describe('discoverLocalFonts、stageFontDir 与 nlfm fonts --json CLI', () => {
     ]
     const stray = strayFonts(pages, { 宋体: { regular: songSub }, 'Times New Roman': { regular: tnrSub } })
     expect(stray).toEqual([{ font: 'CCCCCC+NotoColorEmoji', text: '☺' }])
+  })
+
+  it('stripDuplicateKangxiCmap 与 fontFileForPdf：剥离与正字共用 GID 的康熙部首码位，保留独立部首与常规汉字', () => {
+    // 构造含 Format 4 cmap 的合成字库：
+    //   U+2F42 (⽂, 康熙部首) -> GID 12（与 U+6587 文 共用 GID，应被剥离）
+    //   U+2F43 (⽃, 康熙部首) -> GID 99（独立 GID，不应被误删）
+    //   U+6587 (文, 常规汉字) -> GID 12（正字，必须保留）
+    const base = makeSyntheticFont({ magic: 'otf', familyEn: 'FandolSong', postScriptName: 'FandolSong-Regular' })
+    // 3 segments: [0x2f42..0x2f43] via glyphIdArray, [0x6587..0x6587] via idDelta, [0xffff..0xffff]
+    const segCount = 3
+    const subLen = 14 + segCount * 2 + 2 + segCount * 2 + segCount * 2 + segCount * 2 + 4
+    const cmapSub = Buffer.alloc(subLen)
+    cmapSub.writeUInt16BE(4, 0)
+    cmapSub.writeUInt16BE(subLen, 2)
+    cmapSub.writeUInt16BE(0, 4)
+    cmapSub.writeUInt16BE(segCount * 2, 6)
+    const ends = 14
+    const starts = ends + segCount * 2 + 2
+    const deltas = starts + segCount * 2
+    const ranges = deltas + segCount * 2
+    const glyphs = ranges + segCount * 2
+    // seg 0: 0x2F42..0x2F43 -> glyphIdArray [12, 99]
+    cmapSub.writeUInt16BE(0x2f43, ends + 0)
+    cmapSub.writeUInt16BE(0x2f42, starts + 0)
+    cmapSub.writeInt16BE(0, deltas + 0)
+    cmapSub.writeUInt16BE(glyphs - (ranges + 0), ranges + 0)
+    cmapSub.writeUInt16BE(12, glyphs + 0)
+    cmapSub.writeUInt16BE(99, glyphs + 2)
+    // seg 1: 0x6587..0x6587 -> GID 12 via idDelta
+    cmapSub.writeUInt16BE(0x6587, ends + 2)
+    cmapSub.writeUInt16BE(0x6587, starts + 2)
+    cmapSub.writeUInt16BE((12 - 0x6587) & 0xffff, deltas + 2)
+    cmapSub.writeUInt16BE(0, ranges + 2)
+    // seg 2: 0xFFFF..0xFFFF
+    cmapSub.writeUInt16BE(0xffff, ends + 4)
+    cmapSub.writeUInt16BE(0xffff, starts + 4)
+    cmapSub.writeInt16BE(1, deltas + 4)
+    cmapSub.writeUInt16BE(0, ranges + 4)
+
+    const cmapHeader = Buffer.alloc(4 + 2 * 8)
+    cmapHeader.writeUInt16BE(0, 0)
+    cmapHeader.writeUInt16BE(2, 2)
+    // (0, 3) & (3, 1) 共用同一个 subtable 偏移（复刻 Fandol*.otf 结构）
+    cmapHeader.writeUInt16BE(0, 4)
+    cmapHeader.writeUInt16BE(3, 6)
+    cmapHeader.writeUInt32BE(cmapHeader.length, 8)
+    cmapHeader.writeUInt16BE(3, 12)
+    cmapHeader.writeUInt16BE(1, 14)
+    cmapHeader.writeUInt32BE(cmapHeader.length, 16)
+    const cmapRaw = Buffer.concat([cmapHeader, cmapSub])
+    const cmapPadded = cmapRaw.length % 4 === 0 ? cmapRaw : Buffer.concat([cmapRaw, Buffer.alloc(4 - (cmapRaw.length % 4))])
+
+    // 将 cmap 追加进 base SFNT
+    const oldNum = base.readUInt16BE(4)
+    const newNum = oldNum + 1
+    const oldHdrLen = 12 + oldNum * 16
+    const newHdrLen = 12 + newNum * 16
+    const bodyOld = base.subarray(oldHdrLen)
+    const sfnt = Buffer.alloc(newHdrLen + bodyOld.length + cmapPadded.length)
+    sfnt.writeUInt32BE(base.readUInt32BE(0), 0)
+    sfnt.writeUInt16BE(newNum, 4)
+    for (let i = 0; i < oldNum; i++) {
+      const srcPos = 12 + i * 16
+      const dstPos = 12 + i * 16
+      base.copy(sfnt, dstPos, srcPos, srcPos + 16)
+      sfnt.writeUInt32BE(base.readUInt32BE(srcPos + 8) + 16, dstPos + 8)
+    }
+    const cmapDirPos = 12 + oldNum * 16
+    sfnt.write('cmap', cmapDirPos, 4, 'latin1')
+    sfnt.writeUInt32BE(0, cmapDirPos + 4)
+    sfnt.writeUInt32BE(newHdrLen + bodyOld.length, cmapDirPos + 8)
+    sfnt.writeUInt32BE(cmapRaw.length, cmapDirPos + 12)
+    bodyOld.copy(sfnt, newHdrLen)
+    cmapPadded.copy(sfnt, newHdrLen + bodyOld.length)
+
+    const kangxiDir = path.join(tmpRoot, 'kangxi-strip')
+    fs.mkdirSync(kangxiDir, { recursive: true })
+    const dirtyFont = path.join(kangxiDir, 'DirtySong.otf')
+    fs.writeFileSync(dirtyFont, sfnt)
+
+    const beforeCov = fontCoverage(dirtyFont)!
+    expect(beforeCov.has(0x2f42)).toBe(true)
+    expect(beforeCov.has(0x2f43)).toBe(true)
+    expect(beforeCov.has(0x6587)).toBe(true)
+
+    const cleaned = stripDuplicateKangxiCmap(sfnt)
+    expect(cleaned).toBeDefined()
+    expect(cleaned!.length).toBe(sfnt.length)
+    // 再次对已剥离的字库调用应返回 undefined（幂等）
+    expect(stripDuplicateKangxiCmap(cleaned!)).toBeUndefined()
+
+    const pdfReadyPath = fontFileForPdf(dirtyFont)
+    expect(pdfReadyPath).not.toBe(dirtyFont)
+    const afterCov = fontCoverage(pdfReadyPath)!
+    expect(afterCov.has(0x2f42)).toBe(false)
+    expect(afterCov.has(0x2f43)).toBe(true)
+    expect(afterCov.has(0x6587)).toBe(true)
   })
 })

@@ -18,7 +18,7 @@ export { tryPage, tryPageText, fillFromGeneric, TRY_PARTS, TRY_DEFAULT_PARTS, ty
 export { checkPdf, checkPages, labelPages, titleKind, type CheckOptions, type CheckReport, type CheckResult, type CheckWhere, type PageIssue } from './check/index.ts'
 export { presentOn, readPresenceText, resolveFurniture, type Furniture, type Presence } from './render/page/style.ts'
 export { resolvePlaceholders } from './render/parts/form.ts'
-export { docxFormat, type DocxFormatOptions } from './docx-format.ts'
+export { docxFormat, extractDocxComments, type DocxComment, type DocxFormatOptions } from './docx-format.ts'
 export { renderPages, parsePageList, type PagesOptions, type PagesResult } from './pages.ts'
 export { components, type ComponentInfo } from './components.ts'
 // 导出 Word（export/）

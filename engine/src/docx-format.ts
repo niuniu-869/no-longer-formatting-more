@@ -101,7 +101,7 @@ function sectionXmls(doc: XEl) {
   const body = kid(doc, 'w:body')
   const last = kid(body, 'w:sectPr')
   if (last && !out.includes(last)) out.push(last)
-  return out.length ? out : [{} as XEl]
+  return out.length ? out : [{ name: 'w:sectPr', attrs: {}, children: [] }]
 }
 
 function finalWithSources(defaults: Props, style: Props, direct: Props) {
@@ -120,12 +120,128 @@ function readPart(zip: Map<string, { read(): Buffer }>, name: string) {
   return e ? parseXml(e.read().toString('utf8')) : undefined
 }
 
+export interface DocxComment {
+  id: string
+  author?: string
+  date?: string
+  paragraphIndex?: number
+  anchorText: string
+  text: string
+}
+
+function parseCommentsFromXml(
+  docXml: XEl,
+  commentsXml: XEl | undefined,
+): { comments: DocxComment[]; byPara: Map<number, { id: string; text: string; author?: string }[]> } {
+  const byPara = new Map<number, { id: string; text: string; author?: string }[]>()
+  if (!commentsXml) return { comments: [], byPara }
+
+  const rawComments = new Map<string, { id: string; author?: string; date?: string; text: string }>()
+  const commentEls = [...kids(commentsXml, 'w:comment'), ...descendants(commentsXml, 'w:comment')]
+  for (const c of commentEls) {
+    const id = attr(c, 'id')
+    if (!id || rawComments.has(id)) continue
+    const pTexts = descendants(c, 'w:p')
+      .map((p) => paraText(p).replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+    const body = (pTexts.length ? pTexts.join('\n') : text(c).replace(/\s+/g, ' ').trim()).trim()
+    if (!body) continue
+    const author = attr(c, 'author')?.trim()
+    const date = attr(c, 'date')?.trim()
+    rawComments.set(id, {
+      id,
+      ...(author ? { author } : {}),
+      ...(date ? { date } : {}),
+      text: body,
+    })
+  }
+  if (!rawComments.size) return { comments: [], byPara }
+
+  const activeIds = new Set<string>()
+  const rangeSnippets = new Map<string, string[]>()
+  const firstPara = new Map<string, { index: number; text: string }>()
+
+  const walkAnchor = (el: XEl, pIndex: number, pTxt: string): void => {
+    if (el.name === 'w:commentRangeStart') {
+      const cid = attr(el, 'id')
+      if (cid && rawComments.has(cid)) {
+        activeIds.add(cid)
+        if (!firstPara.has(cid)) firstPara.set(cid, { index: pIndex, text: pTxt })
+      }
+      return
+    }
+    if (el.name === 'w:commentRangeEnd') {
+      const cid = attr(el, 'id')
+      if (cid) activeIds.delete(cid)
+      return
+    }
+    if (el.name === 'w:commentReference') {
+      const cid = attr(el, 'id')
+      if (cid && rawComments.has(cid) && !firstPara.has(cid)) {
+        firstPara.set(cid, { index: pIndex, text: pTxt })
+      }
+      return
+    }
+    if (el.name === 'w:t') {
+      const seg = text(el)
+      if (seg && activeIds.size) {
+        for (const cid of activeIds) {
+          const arr = rangeSnippets.get(cid) ?? []
+          arr.push(seg)
+          rangeSnippets.set(cid, arr)
+        }
+      }
+      return
+    }
+    for (const child of kids(el)) walkAnchor(child, pIndex, pTxt)
+  }
+
+  const allParas = descendants(docXml, 'w:p')
+  allParas.forEach((p, idx) => {
+    const pIndex = idx + 1
+    const pTxt = paraText(p).replace(/\s+/g, ' ').trim()
+    walkAnchor(p, pIndex, pTxt)
+  })
+
+  const comments: DocxComment[] = []
+  for (const [cid, info] of rawComments) {
+    const pHit = firstPara.get(cid)
+    const spanTxt = (rangeSnippets.get(cid) ?? []).join('').replace(/\s+/g, ' ').trim()
+    const anchorText = spanTxt || pHit?.text || ''
+    const entry: DocxComment = {
+      id: cid,
+      ...(info.author ? { author: info.author } : {}),
+      ...(info.date ? { date: info.date } : {}),
+      ...(pHit ? { paragraphIndex: pHit.index } : {}),
+      anchorText,
+      text: info.text,
+    }
+    comments.push(entry)
+    if (pHit) {
+      const list = byPara.get(pHit.index) ?? []
+      list.push({ id: cid, text: info.text, ...(info.author ? { author: info.author } : {}) })
+      byPara.set(pHit.index, list)
+    }
+  }
+  return { comments, byPara }
+}
+
+/** 提取 Word 文档中的所有批注（`word/comments.xml`）及其在正文中的锚点段落与锚点文字。 */
+export function extractDocxComments(file: string): DocxComment[] {
+  const zip = readZip(fs.readFileSync(file))
+  const docXml = readPart(zip, 'word/document.xml')
+  if (!docXml) return []
+  const commentsXml = readPart(zip, 'word/comments.xml')
+  return parseCommentsFromXml(docXml, commentsXml).comments
+}
+
 export interface DocxFormatOptions { paras?: { start: number; end: number } }
 export function docxFormat(file: string, opts: DocxFormatOptions = {}): Any {
   const zip = readZip(fs.readFileSync(file))
   const stylesXml = readPart(zip, 'word/styles.xml')
   const docXml = readPart(zip, 'word/document.xml')
   if (!docXml) throw new Error('DOCX 里没有 word/document.xml')
+  const { comments, byPara: commentsByPara } = parseCommentsFromXml(docXml, readPart(zip, 'word/comments.xml'))
   const defaults = mergeProps(pProps(path(stylesXml, 'w:docDefaults', 'w:pPrDefault', 'w:pPr')), rProps(path(stylesXml, 'w:docDefaults', 'w:rPrDefault', 'w:rPr')))
   const defs = new Map<string, { id: string; name: string; displayName: string; type: string; basedOn?: string; props: Props }>()
   let defaultParaStyleId: string | undefined
@@ -170,7 +286,8 @@ export function docxFormat(file: string, opts: DocxFormatOptions = {}): Any {
     const styleFinal = mergeProps(st)
     for (const k of ['font', 'sizePt', 'sizeName', 'bold', 'italic', 'align', 'indent', 'spacing'] as const) if (JSON.stringify((directP as Any)[k] ?? (directR as Any)[k]) !== JSON.stringify((styleFinal as Any)[k])) (direct as Any)[k] = (directP as Any)[k] ?? (directR as Any)[k]
     const numPr = kid(ppr, 'w:numPr')
-    paragraphs.push({ index: index + 1, text: paraText(p), style: sid ? { id: sid, name: defs.get(sid)?.name ?? sid, displayName: defs.get(sid)?.displayName ?? sid } : undefined, direct, resolved: finalWithSources(defaults, st, mergeProps(directP, directR)), numbering: numPr ? { numId: attr(kid(numPr, 'w:numId'), 'val'), level: num(kid(numPr, 'w:ilvl')?.attrs['w:val']) } : undefined, outlineLevel: num(attr(kid(ppr, 'w:outlineLvl'), 'val')) !== undefined ? num(attr(kid(ppr, 'w:outlineLvl'), 'val'))! + 1 : undefined, inTable: false, _p: p, _final: final })
+    const pComments = commentsByPara.get(index + 1)
+    paragraphs.push({ index: index + 1, text: paraText(p), style: sid ? { id: sid, name: defs.get(sid)?.name ?? sid, displayName: defs.get(sid)?.displayName ?? sid } : undefined, direct, resolved: finalWithSources(defaults, st, mergeProps(directP, directR)), numbering: numPr ? { numId: attr(kid(numPr, 'w:numId'), 'val'), level: num(kid(numPr, 'w:ilvl')?.attrs['w:val']) } : undefined, outlineLevel: num(attr(kid(ppr, 'w:outlineLvl'), 'val')) !== undefined ? num(attr(kid(ppr, 'w:outlineLvl'), 'val'))! + 1 : undefined, ...(pComments?.length ? { comments: pComments } : {}), inTable: false, _p: p, _final: final })
   })
   // 标记表格内段落（避免把内部实现字段写出去）。
   for (const tbl of descendants(docXml, 'w:tbl')) for (const p of descendants(tbl, 'w:p')) { const x = paragraphs.find((q) => q._p === p); if (x) x.inTable = true }
@@ -179,6 +296,6 @@ export function docxFormat(file: string, opts: DocxFormatOptions = {}): Any {
   const textboxes = descendants(docXml, 'w:txbxContent').map((x, index) => ({ index: index + 1, text: descendants(x, 'w:t').map((t) => text(t)).join('') })).filter((x) => x.text)
   const shapes = descendants(docXml, 'w:txbxContent').length ? [] : descendants(docXml, 'w:drawing').filter((x) => descendants(x, 'w:t').length).map((x, index) => ({ index: index + 1, text: descendants(x, 'w:t').map((t) => text(t)).join('') }))
   const styles = [...defs.values()].map((s) => ({ id: s.id, name: s.name, displayName: s.displayName, type: s.type, basedOn: s.basedOn, resolved: finalWithSources(defaults, resolveStyle(s.id), {}) }))
-  return { file, documentDefaults: { resolved: finalWithSources(defaults, {}, {}) }, sections: sectionReports, styles, paragraphs: paraOut, textboxes, shapes, tables, settings: { differentOddEven: evenOdd } }
+  return { file, documentDefaults: { resolved: finalWithSources(defaults, {}, {}) }, sections: sectionReports, styles, paragraphs: paraOut, comments, textboxes, shapes, tables, settings: { differentOddEven: evenOdd } }
 }
 

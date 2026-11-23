@@ -2,6 +2,7 @@
 // 字体不随包分发，只引用路径（SPEC 3.1）；支持自动扫描本机目录与二进制解析 OpenType/TrueType/TTC name 表。
 
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -154,13 +155,13 @@ export function fontTableFromDir(dir: string): FontTable {
 
 /** PDF 里的字体名（去掉子集前缀后）可能出现的写法，用来认字体。 */
 export const FONT_ALIASES: Record<string, string[]> = {
-  宋体: ['SimSun', 'NSimSun', 'Songti SC', 'STSong', 'SimSun_GB2312', 'Song', '宋体_GB2312', '宋体'],
-  黑体: ['SimHei', 'Heiti SC', 'STHeiti', 'Hei', '黑体'],
+  宋体: ['SimSun', 'NSimSun', 'Songti SC', 'STSong', 'SimSun_GB2312', 'NotoSerifCJK', 'SourceHanSerif', '思源宋体', 'Song', '宋体_GB2312', '宋体'],
+  黑体: ['SimHei', 'Heiti SC', 'STHeiti', 'NotoSansCJK', 'SourceHanSans', '思源黑体', 'Hei', '黑体'],
   楷体: ['KaiTi', 'KaiTi_GB2312', 'Kaiti SC', 'STKaiti', 'SimKai', 'Kai', '楷体_GB2312', '楷体'],
   仿宋: ['FangSong', 'FangSong_GB2312', 'SimFang', 'Fang', '仿宋_GB2312', '仿宋'],
-  'Times New Roman': ['TimesNewRoman', 'Times New Roman', 'Times-Roman', 'Times'],
-  Arial: ['Arial', 'Helvetica'],
-  'Courier New': ['CourierNew', 'Courier'],
+  'Times New Roman': ['TimesNewRoman', 'Times New Roman', 'Times-Roman', 'Times', 'NimbusRoman', 'NimbusRomNo9L', 'TeXGyreTermes', 'LiberationSerif'],
+  Arial: ['Arial', 'Helvetica', 'NimbusSans', 'TeXGyreHeros', 'LiberationSans'],
+  'Courier New': ['CourierNew', 'Courier', 'NimbusMono', 'TeXGyreCursor', 'LiberationMono'],
 }
 
 /** 去掉 PDF 字体名的子集前缀（如 "AAAAAA+SimSun" → "SimSun"）。 */
@@ -1002,8 +1003,270 @@ export function discoverLocalFonts(opts?: DiscoverFontsOptions): DiscoveredFonts
   return { table, details, missingCore }
 }
 
+function sfntChecksum(buf: Buffer, offset: number, length: number): number {
+  let sum = 0
+  const end = Math.min(buf.length, offset + length)
+  let p = offset
+  for (; p + 4 <= end; p += 4) {
+    sum = (sum + buf.readUInt32BE(p)) >>> 0
+  }
+  if (p < end) {
+    let tail = 0
+    for (let i = 0; i < 4; i++) {
+      tail = ((tail << 8) | (p + i < end ? buf[p + i]! : 0)) >>> 0
+    }
+    sum = (sum + tail) >>> 0
+  }
+  return sum >>> 0
+}
+
 /**
- * 将 FontTable 物化到一个标准字体目录（优先符号链接，权限不足时回退复制文件），
+ * 剥离单字体（.ttf/.otf）cmap 表中与常规汉字（U+3400–U+9FFF）共用同一 glyphId 的康熙部首/中日韩部首补充码位（U+2E80–U+2FDF）。
+ * 原因：部分开源字库（如 FandolSong / FandolHei / FandolKai / FandolFang）把 U+2F00 段部首与正字映射到同一个 GID，
+ * Chromium/Skia 生成 PDF 子集字体的 ToUnicode 表时会优先取码位更小的 U+2Fxx，导致 PDF 文字层变成康熙部首（复制、检索和交付前核对不过）。
+ * 原地清零共享 GID 的部首映射并重算 SFNT 表校验和，文件字节长度不变，也不影响不与正字共享 GID 的独立部首字形。
+ */
+export function stripDuplicateKangxiCmap(buf: Buffer): Buffer | undefined {
+  if (buf.length < 32) return undefined
+  const magic = buf.readUInt32BE(0)
+  if (!VALID_SFNT_MAGICS.has(magic)) return undefined
+  const numTables = buf.readUInt16BE(4)
+  if (numTables === 0 || numTables > 256 || 12 + numTables * 16 > buf.length) return undefined
+
+  let cmapDirPos = -1
+  let cmapOff = -1
+  let cmapLen = 0
+  let headDirPos = -1
+  let headOff = -1
+  let headLen = 0
+
+  for (let i = 0; i < numTables; i++) {
+    const pos = 12 + i * 16
+    const tag = buf.toString('latin1', pos, pos + 4)
+    const off = buf.readUInt32BE(pos + 8)
+    const len = buf.readUInt32BE(pos + 12)
+    if (off + len > buf.length) return undefined
+    if (tag === 'cmap') {
+      cmapDirPos = pos
+      cmapOff = off
+      cmapLen = len
+    } else if (tag === 'head') {
+      headDirPos = pos
+      headOff = off
+      headLen = len
+    }
+  }
+  if (cmapOff < 0 || cmapLen < 4) return undefined
+
+  const numSub = buf.readUInt16BE(cmapOff + 2)
+  if (cmapOff + 4 + numSub * 8 > buf.length) return undefined
+
+  const subOffsets = new Set<number>()
+  for (let i = 0; i < numSub; i++) {
+    const rec = cmapOff + 4 + i * 8
+    const pid = buf.readUInt16BE(rec)
+    if (pid !== 0 && pid !== 3) continue
+    const subOff = cmapOff + buf.readUInt32BE(rec + 4)
+    if (subOff + 14 <= buf.length) subOffsets.add(subOff)
+  }
+  if (!subOffsets.size) return undefined
+
+  const hanGids = new Set<number>()
+  for (const subOff of subOffsets) {
+    const fmt = buf.readUInt16BE(subOff)
+    if (fmt === 4) {
+      const segCount = buf.readUInt16BE(subOff + 6) >> 1
+      const ends = subOff + 14
+      const starts = ends + segCount * 2 + 2
+      const deltas = starts + segCount * 2
+      const ranges = deltas + segCount * 2
+      if (ranges + segCount * 2 > buf.length) continue
+      for (let s = 0; s < segCount; s++) {
+        const end = buf.readUInt16BE(ends + s * 2)
+        const start = buf.readUInt16BE(starts + s * 2)
+        if (end < 0x3400 || start > 0x9fff) continue
+        const delta = buf.readInt16BE(deltas + s * 2)
+        const ro = buf.readUInt16BE(ranges + s * 2)
+        const lo = Math.max(start, 0x3400)
+        const hi = Math.min(end, 0x9fff)
+        for (let cp = lo; cp <= hi; cp++) {
+          let gid = 0
+          if (ro === 0) {
+            gid = (cp + delta) & 0xffff
+          } else {
+            const p = ranges + s * 2 + ro + (cp - start) * 2
+            if (p + 2 <= buf.length) {
+              const raw = buf.readUInt16BE(p)
+              if (raw !== 0) gid = (raw + delta) & 0xffff
+            }
+          }
+          if (gid !== 0) hanGids.add(gid)
+        }
+      }
+    } else if (fmt === 12 && subOff + 16 <= buf.length) {
+      const groups = buf.readUInt32BE(subOff + 12)
+      if (subOff + 16 + groups * 12 > buf.length) continue
+      for (let g = 0; g < groups; g++) {
+        const r = subOff + 16 + g * 12
+        const start = buf.readUInt32BE(r)
+        const end = buf.readUInt32BE(r + 4)
+        if (end < 0x3400 || start > 0x9fff) continue
+        const baseGid = buf.readUInt32BE(r + 8)
+        const lo = Math.max(start, 0x3400)
+        const hi = Math.min(end, 0x9fff)
+        for (let cp = lo; cp <= hi; cp++) {
+          const gid = baseGid + (cp - start)
+          if (gid !== 0) hanGids.add(gid)
+        }
+      }
+    }
+  }
+  if (!hanGids.size) return undefined
+
+  let out: Buffer | undefined
+  const ensureCopy = () => {
+    if (!out) out = Buffer.from(buf)
+    return out
+  }
+
+  for (const subOff of subOffsets) {
+    const fmt = buf.readUInt16BE(subOff)
+    if (fmt === 4) {
+      const segCount = buf.readUInt16BE(subOff + 6) >> 1
+      const ends = subOff + 14
+      const starts = ends + segCount * 2 + 2
+      const deltas = starts + segCount * 2
+      const ranges = deltas + segCount * 2
+      if (ranges + segCount * 2 > buf.length) continue
+      for (let s = 0; s < segCount; s++) {
+        const end = buf.readUInt16BE(ends + s * 2)
+        const start = buf.readUInt16BE(starts + s * 2)
+        if (end < 0x2e80 || start > 0x2fdf) continue
+        const delta = buf.readInt16BE(deltas + s * 2)
+        const ro = buf.readUInt16BE(ranges + s * 2)
+        if (ro !== 0) {
+          const lo = Math.max(start, 0x2e80)
+          const hi = Math.min(end, 0x2fdf)
+          for (let cp = lo; cp <= hi; cp++) {
+            const p = ranges + s * 2 + ro + (cp - start) * 2
+            if (p + 2 > buf.length) continue
+            const raw = (out ?? buf).readUInt16BE(p)
+            if (raw === 0) continue
+            const gid = (raw + delta) & 0xffff
+            if (hanGids.has(gid)) {
+              ensureCopy().writeUInt16BE(0, p)
+            }
+          }
+        } else if (start === end && start >= 0x2e80 && start <= 0x2fdf) {
+          const gid = (start + delta) & 0xffff
+          if (gid !== 0 && hanGids.has(gid)) {
+            ensureCopy().writeUInt16BE((0x10000 - start) & 0xffff, deltas + s * 2)
+          }
+        }
+      }
+    } else if (fmt === 12 && subOff + 16 <= buf.length) {
+      const groups = buf.readUInt32BE(subOff + 12)
+      if (subOff + 16 + groups * 12 > buf.length) continue
+      for (let g = 0; g < groups; g++) {
+        const r = subOff + 16 + g * 12
+        let start = (out ?? buf).readUInt32BE(r)
+        let end = (out ?? buf).readUInt32BE(r + 4)
+        let baseGid = (out ?? buf).readUInt32BE(r + 8)
+        if (end < 0x2e80 || start > 0x2fdf || baseGid === 0) continue
+        while (start < end && start >= 0x2e80 && start <= 0x2fdf && hanGids.has(baseGid)) {
+          start++
+          baseGid++
+          const dst = ensureCopy()
+          dst.writeUInt32BE(start, r)
+          dst.writeUInt32BE(baseGid, r + 8)
+        }
+        while (end > start && end >= 0x2e80 && end <= 0x2fdf && hanGids.has(baseGid + (end - start))) {
+          end--
+          ensureCopy().writeUInt32BE(end, r + 4)
+        }
+        if (start === end && start >= 0x2e80 && start <= 0x2fdf && hanGids.has(baseGid)) {
+          ensureCopy().writeUInt32BE(0, r + 8)
+        }
+      }
+    }
+  }
+
+  if (!out) return undefined
+
+  if (cmapDirPos >= 0) {
+    out.writeUInt32BE(sfntChecksum(out, cmapOff, cmapLen), cmapDirPos + 4)
+  }
+  if (headOff >= 0 && headLen >= 12) {
+    out.writeUInt32BE(0, headOff + 8)
+    if (headDirPos >= 0) {
+      out.writeUInt32BE(sfntChecksum(out, headOff, headLen), headDirPos + 4)
+    }
+    const total = sfntChecksum(out, 0, out.length)
+    out.writeUInt32BE((0xb1b0afba - total) >>> 0, headOff + 8)
+  }
+  return out
+}
+
+const pdfFontCache = new Map<string, string>()
+
+/**
+ * 返回可供 Chromium 打印 PDF 使用的本地字库路径：
+ * 若单字体含共享 GID 的康熙部首码位，则在系统临时目录生成剥离后的干净副本并缓存，消除 PDF 文字层康熙部首问题。
+ */
+export function fontFileForPdf(filePath: string): string {
+  if (!filePath) return filePath
+  let realPath: string
+  let st: fs.Stats
+  try {
+    realPath = fs.realpathSync(filePath)
+    st = fs.statSync(realPath)
+    if (!st.isFile() || st.size < 32) return filePath
+  } catch {
+    return filePath
+  }
+  const ext = path.extname(realPath).toLowerCase()
+  if (ext === '.ttc' || ext === '.otc') return filePath
+
+  const cacheKey = `${realPath}:${st.size}:${st.mtimeMs}`
+  const cached = pdfFontCache.get(cacheKey)
+  if (cached && fs.existsSync(cached)) return cached
+
+  try {
+    const fd = fs.openSync(realPath, 'r')
+    let magic = 0
+    try {
+      const h4 = Buffer.allocUnsafe(4)
+      if (fs.readSync(fd, h4, 0, 4, 0) === 4) magic = h4.readUInt32BE(0)
+    } finally {
+      fs.closeSync(fd)
+    }
+    if (!VALID_SFNT_MAGICS.has(magic)) {
+      pdfFontCache.set(cacheKey, filePath)
+      return filePath
+    }
+    const cleaned = stripDuplicateKangxiCmap(fs.readFileSync(realPath))
+    if (!cleaned) {
+      pdfFontCache.set(cacheKey, filePath)
+      return filePath
+    }
+    const cacheDir = path.join(os.tmpdir(), `nlfm-clean-fonts-${process.getuid?.() ?? 0}`)
+    fs.mkdirSync(cacheDir, { recursive: true })
+    const hash = createHash('sha1').update(cacheKey).digest('hex').slice(0, 12)
+    const outFile = path.join(cacheDir, `${hash}-${path.basename(realPath)}`)
+    if (!fs.existsSync(outFile)) {
+      const tmpFile = `${outFile}.tmp-${process.pid}`
+      fs.writeFileSync(tmpFile, cleaned, { mode: 0o644 })
+      fs.renameSync(tmpFile, outFile)
+    }
+    pdfFontCache.set(cacheKey, outFile)
+    return outFile
+  } catch {
+    return filePath
+  }
+}
+
+/**
+ * 将 FontTable 物化到一个标准字体目录（优先符号链接，权限不足时回退复制文件；对含共享 GID 康熙部首的单字体自动写入剥离后的副本），
  * 使用 KNOWN 标准文件名并保留原文件扩展名（.ttc/.ttf/.otf），保证 fontTableFromDir(targetDir) 可完整读回。
  */
 export function stageFontDir(table: FontTable, targetDir: string): string {
@@ -1033,8 +1296,20 @@ export function stageFontDir(table: FontTable, targetDir: string): string {
     } catch {
       if (!fs.existsSync(realSrc)) return
     }
-    const dest = path.join(outDir, `${stem}${normExt(realSrc)}`)
+    const ext = normExt(realSrc)
+    const dest = path.join(outDir, `${stem}${ext}`)
     if (path.resolve(dest) === path.resolve(realSrc)) return
+    if (ext !== '.ttc') {
+      try {
+        const cleaned = stripDuplicateKangxiCmap(fs.readFileSync(realSrc))
+        if (cleaned) {
+          fs.writeFileSync(dest, cleaned, { mode: 0o644 })
+          return
+        }
+      } catch {
+        /* 读取失败时退回原文件链接或复制 */
+      }
+    }
     try {
       fs.symlinkSync(realSrc, dest)
     } catch {

@@ -30,7 +30,7 @@ import { coverGuard } from './coverguard.ts'
 import { fixFontFamilies, fontFixText, sanitizeCustomCssUnits } from './cssfonts.ts'
 import { type Preflight, preflight } from './preflight.ts'
 import { classify, type Honest, reviewLines } from './honest.ts'
-import { fileSha, type FormatFileRecord, htmlText } from './inputs.ts'
+import { docxSpecText, fileSha, type FormatFileRecord, htmlText } from './inputs.ts'
 import { applyUserEditsFile, userEditsDigest } from './useredit.ts'
 import { type EngineLeftOut, leftOutBlocks, leftOutForModel, missedNotes, noQuotes, panelWarnings, reviewForModel, reviewNotes } from './notes.ts'
 import { type Ask, formatCheckSummaryLine, type Mode, type Output, type PaperPart, type Round, type RoundId, type SelfTestResult, type SessionState, type Slip, type StatePatch, summarizeCheckCounts } from './shared.ts'
@@ -1062,7 +1062,10 @@ async function readSpecPages(e: Engine, file: string): Promise<{ text: string; p
     if (!text.trim()) throw new Error('规范网页里取不出文字：请交学校发的 Word 或 PDF 版')
     return { text }
   }
-  if (/\.(docx|md|markdown)$/i.test(file)) {
+  if (/\.docx$/i.test(file)) {
+    return { text: docxSpecText(e, file, '\n\n') }
+  }
+  if (/\.(md|markdown)$/i.test(file)) {
     return { text: e.ingestFile(file, {}).blocks.map((b) => {
       if (!b.table) return e.inlineText(b.content ?? [])
       return b.table.rows.map((row) => row.map((c) => e.inlineText(c.content).replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean).join(' | ')).filter(Boolean).join('\n\n')
@@ -1218,7 +1221,7 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
   const how = [
     '',
     '做法：规范原文已经全部在上面，规范用文字写了的，直接按 schema 交这几个部位的格式项（source 写 spec），不用读文件、不用跑命令。',
-    specDocx ? `规范原件是 Word（${opts.spec}），它的样式和页面设置也是格式。代码已经读了节设置和正文、各级标题的最终格式，读到的会直接成项（source=sample，排在规范文字之后），摘要在上面；还要看别的样式时跑 \`${nlfmCommand(w)} docx-format "${opts.spec}" --json | jq '{documentDefaults, sections, styles}'\`。` : '',
+    specDocx ? `规范原件是 Word（${opts.spec}）：它的所有 Word 批注（含批注锚点位置）已全部合并在上面的规范原文里，请与正文条款一并按 spec 提取；它的页面设置、样式和示例段落上的直接格式也是格式依据。代码能直接确认的模板项（若有）已列在上面；若还要查看分节边距、样式或示例段落上的直接格式（如题名、摘要、关键词、参考文献示例段），跑 \`${nlfmCommand(w)} docx-format "${opts.spec}" --json | jq -c '{documentDefaults, sections, comments, styles: [.styles[] | {id, displayName, type, resolved}], paragraphs: [.paragraphs[0:60][] | {i: .index, s: .style.displayName, t: .text[0:36], r: .resolved}]}'\`（注意区分模板里写着“此处请填写”的醒目大字占位提示与真实示例段）。` : '',
     specPdf
       ? [
         `规范本身是排好的模板示例、这几个部位的格式是排出来给人看的（没用文字写）时，不要报“规范没写”，用量具量规范文件本身（P14）：`,

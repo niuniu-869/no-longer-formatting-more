@@ -1,6 +1,6 @@
 # DeepSeek Harness（dsh）兼容性说明
 
-本插件基于`dsh 0.2.1-rc.2`接口开发，目前仅在该版本上完成完整验证。安装`dsh`本体请参考其官方发行说明。装好`dsh`后，在本仓库根目录执行以下命令完成构建与插件安装：
+本插件基于`dsh 0.2.1-rc.2`接口开发并完整验证，同时兼容尚无`workingDirectory`宿主服务的`dsh 0.2.0.x`版本以及`0.2.2.x`版本（在有`workingDirectory`服务时优先调用`workingDirectory.ensure`，在`0.2.0.x`环境下自动回退读取`session.header.cwd`）。安装`dsh`本体请参考其官方发行说明。装好`dsh`后，在本仓库根目录执行以下命令完成构建与插件安装：
 
 ```bash
 pnpm --dir engine install

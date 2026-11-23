@@ -9,7 +9,7 @@
 // 所有 px 取整：基线在 PDF 里对齐到整 px（0.1pt），取整后同一种排法在页面任何位置量出来都一样。
 
 import { pathToFileURL } from 'node:url'
-import { FONT_ALIASES, type FontTable } from '../fonts.ts'
+import { FONT_ALIASES, fontFileForPdf, type FontTable } from '../fonts.ts'
 import { CSS_PX_PER_PT } from '../units.ts'
 import { blockCss } from './blocks/index.ts'
 import { mathFont } from './blocks/equation.ts'
@@ -111,7 +111,7 @@ class FontFaces {
     const fam = `nf${this.faces.size}`
     const range = latin ? `;unicode-range:${LATIN_RANGE}` : ''
     const face = (family: string, file: string, weight: number, style: string) =>
-      `@font-face{font-family:${family};src:url("${pathToFileURL(file).href}");font-weight:${weight};font-style:${style}${range}}`
+      `@font-face{font-family:${family};src:url("${pathToFileURL(fontFileForPdf(file)).href}");font-weight:${weight};font-style:${style}${range}}`
     this.css.push(face(fam, files.regular, 400, 'normal'))
     if (files.bold) this.css.push(face(fam, files.bold, 700, 'normal'))
     if (files.italic) this.css.push(face(fam, files.italic, 400, 'italic'))

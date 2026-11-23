@@ -129,7 +129,7 @@ sequenceDiagram
 
 | 依赖项 | 版本与说明 |
 |---|---|
-| **DeepSeek Harness（`dsh`）** | **`0.2.1-rc.2`**（目前仅在该版本完整验证，安装见[dsh官方仓库](https://github.com/deepseek-ai/deepseek-harness)，宿主兼容说明见[`plugin/DSH-COMPAT.md`](plugin/DSH-COMPAT.md)）。DeepSeek官方模型最高推理强度为`max`（无`xhigh`）。 |
+| **DeepSeek Harness（`dsh`）** | **`0.2.1-rc.2`**（完整验证版本，同时兼容`0.2.0.x`与`0.2.2.x`，安装见[dsh官方仓库](https://github.com/deepseek-ai/deepseek-harness)，宿主兼容说明见[`plugin/DSH-COMPAT.md`](plugin/DSH-COMPAT.md)）。DeepSeek官方模型最高推理强度为`max`（无`xhigh`）。 |
 | **Node.js与pnpm** | **Node.js 22**与**pnpm 12**。 |
 | **Chromium内核浏览器** | **Chrome、Chromium或Edge**（自动查找常见安装路径，也可设`NLFM_CHROME`显式指定）。 |
 | **MuPDF（`mutool`）** | 用于测量PDF物理坐标、核对文字层与生成页面预览图；可选配ImageMagick `montage`与poppler `pdffonts`。 |

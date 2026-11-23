@@ -101,10 +101,35 @@ export function htmlText(html: string): string {
     .join('\n')
 }
 
+/** 提取 Word 规范或模板的正文、表格、脚注与全部 Word 批注（保留批注锚点上下文，不用于读入论文原稿）。 */
+export function docxSpecText(e: Engine, filePath: string, paragraphSep = '\n\n'): string {
+  const blocks = e.ingestFile(filePath, {}).blocks
+    .map((b) => {
+      if (!b.table) return e.inlineText(b.content ?? [])
+      return b.table.rows
+        .map((row) => row.map((c) => e.inlineText(c.content).replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean).join(' | '))
+        .filter(Boolean)
+        .join(paragraphSep)
+    })
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const comments = typeof (e as Partial<Engine>).extractDocxComments === 'function' ? e.extractDocxComments(filePath) : []
+  const commentBlocks = comments
+    .filter((c) => c.text.trim().length > 0)
+    .map((c) => {
+      const anchor = c.anchorText.replace(/\s+/g, ' ').trim().slice(0, 60)
+      return anchor
+        ? `【Word批注#${c.id}｜批注位置：「${anchor}」】${c.text.trim()}`
+        : `【Word批注#${c.id}】${c.text.trim()}`
+    })
+  return [...blocks, ...commentBlocks].join(paragraphSep)
+}
+
 /** 提取单份规范/模板文件的纯文本（用于同时上传“规范+模板”两份文件时合并给拆格式阶段）。 */
 export async function extractSpecFileText(e: Engine, filePath: string): Promise<string> {
   const ext = extOf(filePath)
-  if (ext === '.docx' || ext === '.md' || ext === '.markdown') {
+  if (ext === '.docx') return docxSpecText(e, filePath, '\n')
+  if (ext === '.md' || ext === '.markdown') {
     return e.ingestFile(filePath, {}).blocks
       .map((b) => {
         if (!b.table) return e.inlineText(b.content ?? [])

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { CHILD_PROMPT, fromIntake, intakeFormat, isChildAgent, sessionFileAttachments, typesetterPrompt, type Upload } from '../src/agent.ts'
+import { CHILD_PROMPT, fromIntake, inject as agentInject, intakeFormat, isChildAgent, sessionFileAttachments, typesetterPrompt, type Upload } from '../src/agent.ts'
 import { answerText, describeEvent } from '../src/client/Panel.tsx'
 import { pingBody } from '../src/index.ts'
 import { MODE_TOOLS, MODES, PRESET_IDS, TOOL } from '../src/shared.ts'
@@ -106,5 +106,16 @@ describe('打包约定', () => {
   })
   it('ping 带插件名', () => {
     expect(pingBody('t')).toMatchObject({ ok: true, plugin: 'dsh-plugin-no-longer-formatting-more', build: 't' })
+  })
+  it('agent 静态 inject 不含 workingDirectory 与 sessionProjections，兼容无该服务的 dsh 0.2.0.x 宿主', () => {
+    expect(agentInject).not.toContain('workingDirectory')
+    expect(agentInject).not.toContain('sessionProjections')
+  })
+  it('每个 preset 同时声明 Linux/macOS 的 tool-bash 与 Windows 的 tool-pwsh', () => {
+    const groups = patch.split('- id: preset-').slice(1)
+    for (const g of groups) {
+      expect(g).toContain('@deepseek-ai/dsh-tool-bash')
+      expect(g).toContain('@deepseek-ai/dsh-tool-pwsh')
+    }
   })
 })
