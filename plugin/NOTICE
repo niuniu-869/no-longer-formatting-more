@@ -1,0 +1,83 @@
+dsh-plugin-no-longer-formatting-more — 第三方署名 / Third-party notices
+=====================================================================
+
+代码以 MIT 授权（见 LICENSE）。其中构建配置改编自第三方 MIT 代码，源码仓文档配图中的
+角色插画不在 MIT 范围内，分别说明如下。
+Code is MIT-licensed (see LICENSE). The build preset is adapted from
+third-party MIT code, and the character illustrations in repository documentation
+are not covered by MIT; see below.
+
+
+build/tsdown.client.ts、build/web-platform.ts（构建配置 / build preset）
+----------------------------------------------------------------------
+
+改编自 Small-tailqwq 的 dsh-deep-whale（maid-atelier/build/），其中 asyncChunkRequirePlugin 来自 DeepSeek 的
+deepseek-harness（packages/client/tsdown.client.ts）。两者都按 MIT 授权，许可原文如下。
+Adapted from Small-tailqwq's dsh-deep-whale (maid-atelier/build/); asyncChunkRequirePlugin
+is ported from DeepSeek's deepseek-harness (packages/client/tsdown.client.ts).
+Both are MIT-licensed:
+
+  https://github.com/Small-tailqwq/dsh-deep-whale
+  Copyright (c) 2026 Small-tailqwq
+
+  https://github.com/deepseek-ai/deepseek-harness
+  Copyright (c) 2026 DeepSeek
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+lib/client.pdfjs.js、lib/client.js（构建产物里打进去的第三方代码 / bundled third-party code）
+----------------------------------------------------------------------
+
+只发源码时这两项不在包里；另发打好的包（lib/）时随附：
+Only relevant when the built lib/ is distributed:
+
+- pdf.js（pdfjs-dist 6.4.299，lib/client.pdfjs.js）：Copyright Mozilla Foundation，
+  按 Apache License 2.0 授权 / licensed under the Apache License, Version 2.0
+  （https://www.apache.org/licenses/LICENSE-2.0）。打包时去掉了它的许可证头。
+- React、React DOM（19.2.9，lib/client.js）：Copyright (c) Meta Platforms, Inc. and affiliates，
+  按 MIT 授权 / licensed under the MIT License（https://github.com/facebook/react/blob/main/LICENSE）。
+
+
+docs/screenshots/（源码仓文档配图中的鲸鱼娘「大肥鱼」插画 / documentation illustrations）
+----------------------------------------------------------------------
+
+仅存在于源码仓库文档截图（docs/screenshots/）中，不打进插件发布包（.tgz）。
+Present only in source-repository documentation screenshots (docs/screenshots/);
+not packaged into the plugin .tgz tarball.
+
+这是 DeepSeek 鲸鱼娘（蓝色大肥鱼）形象的演绎作品，按 CC BY-NC-SA 4.0 授权：
+署名必须保留下面完整的创作链；只能非商业使用；再演绎须以相同方式共享。
+Derivative illustrations of the DeepSeek whale-girl character, licensed CC BY-NC-SA 4.0:
+keep the full attribution chain below, non-commercial use only, share alike.
+
+1. 原作 (original character): 上善无形 — 鲸鱼娘角色形象。
+   Bilibili UID 4456176; pixiv https://www.pixiv.net/users/62155430
+2. 二创 (DeepSeek redesign): ZipZipPipe — 加入 DeepSeek 元素的鲸鱼娘设计。
+   Bilibili UID 4168597; pixiv https://www.pixiv.net/users/18604994
+   设定参考整理：https://github.com/Neko3000/deepseek-whalechan
+3. 本项目文档配图 (this repository's documentation): 以上述形象为参考图做图生图，
+   制作首屏概念插画与子 Agent 技术图解立绘（2026-11）。
+   Image-to-image generation with the above as reference for documentation
+   hero illustration and sub-agent diagram sprites (2026-11).
+
+美术版权归以上各作者所有，包括嵌入和变换后的副本。
+Artwork copyright remains with the respective authors above, including
+embedded and transformed copies.
+
+CC BY-NC-SA 4.0: https://creativecommons.org/licenses/by-nc-sa/4.0/

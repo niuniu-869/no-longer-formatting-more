@@ -1,0 +1,46 @@
+{
+  "name": "nlfm-engine",
+  "version": "0.1.0",
+  "description": "论文排版引擎：文档模型 + 格式档案 → PDF，并量出版式数值。纯 TypeScript，不依赖 dsh。",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.14.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "nlfm": "./bin/nlfm"
+  },
+  "files": [
+    "dist",
+    "bin"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc -p .",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "pdf-lib": "1.17.1",
+    "pdfjs-dist": "6.4.299",
+    "playwright-core": "1.65.1",
+    "temml": "0.14.0",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "tsdown": "0.22.14",
+    "typescript": "^5.9.3",
+    "vitest": "5.0.5"
+  }
+}

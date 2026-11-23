@@ -1,0 +1,25 @@
+# 依赖和构建产物
+node_modules/
+engine/dist/
+plugin/lib/
+*.tgz
+*.map
+
+# 字体不随仓库分发，由使用者自己准备
+*.ttf
+*.ttc
+*.otf
+*.woff
+*.woff2
+
+# 论文、规范、模板原件不进仓库（合成样例除外）
+*.pdf
+*.doc
+*.docx
+!engine/fixtures/sample/sample.docx
+
+# 运行时产物
+.nlfm/
+format-cache/
+**/__pycache__/
+*.log

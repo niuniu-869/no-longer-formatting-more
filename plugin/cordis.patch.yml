@@ -1,0 +1,166 @@
+# no-longer-formatting-more 插件的 bundle 补丁，叠在 dsh-web-app 之后。
+#
+# 三个功能各是一个 agent preset：nlfm-auto（一键排完）、nlfm-step（一步步来）、nlfm-check（只帮我查）。
+# preset 只能在会话第一轮之前选（宿主对已开始的会话报 agent-preset/locked），进去之后换不了。
+#
+# 每个 preset 里，工作流引擎（dsh-workflow-ptc）和排版员 agent 放在同一个 cordis:group 隔离组里：
+# dsh-web-app 把宿主级的 workflow-ptc 关掉了，workflowEngine 服务只在 preset 自己的组里提供，
+# 服务的提供方和消费方必须在同一个隔离组里才看得见（dsh-agent-preset-registry README）。
+- insert:
+    # 宿主端：进度总线、/api/nlfm/* 路由（仅所有者可访问）。
+    - id: nlfm-host
+      name: dsh-plugin-no-longer-formatting-more
+
+    - id: preset-nlfm-auto
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: nlfm-auto
+        name: 一键排完
+        description: 给论文和格式，一次排好，最后给你看结果。
+        order: 0
+        plugins:
+          - id: nlfm
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              # 本机 4 核时默认并发是 min(16, max(1, 核数 - 2)) = 2，这里按 dsh 的子 agent 上限 8 写死。
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+                  maxConcurrentAgents: 8
+              - id: nlfm-agent
+                name: dsh-plugin-no-longer-formatting-more/agent
+                config:
+                  mode: auto
+                  childTools: inherit
+          # 子 agent 干活要的 bash、读写文件、搜索（同 dsh-web-app 的 standard preset）；排版员那一层由插件按 agent 屏蔽，只留 nlfm_* 工具
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+
+    - id: preset-nlfm-step
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: nlfm-step
+        name: 一步步来
+        description: 每一步停下来给你看，你点头再往下走。
+        order: 1
+        plugins:
+          - id: nlfm
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+                  maxConcurrentAgents: 8
+              - id: nlfm-agent
+                name: dsh-plugin-no-longer-formatting-more/agent
+                config:
+                  mode: step
+                  childTools: inherit
+          # 子 agent 干活要的 bash、读写文件、搜索（同 dsh-web-app 的 standard preset）；排版员那一层由插件按 agent 屏蔽，只留 nlfm_* 工具
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+
+    - id: preset-nlfm-check
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: nlfm-check
+        name: 只帮我查
+        description: 只检查你交来的PDF或Word论文，逐项告诉你哪里不合规范。
+        order: 2
+        plugins:
+          - id: nlfm
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+                  maxConcurrentAgents: 8
+              - id: nlfm-agent
+                name: dsh-plugin-no-longer-formatting-more/agent
+                config:
+                  mode: check
+                  childTools: inherit
+          # 子 agent 干活要的 bash、读写文件、搜索（同 dsh-web-app 的 standard preset）；排版员那一层由插件按 agent 屏蔽，只留 nlfm_* 工具
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+
+# 隐私默认值：论文是用户自己的东西，默认不让它离开排版需要的那几次模型请求。
+# - 会话日志不随请求上传给 DeepSeek（session-log-deepseek 默认开着，会把整个会话日志、包括工具结果作为 dsh_session_log 一起发出去）；
+# - 不用第一条消息让模型起标题（session-title-llm）；标题改用论文的文件名（排版员读入论文时改）。
+# 补丁按行 id 整行替换 config，这里只写要关的那一项。用户在网页“设置 → 通用”里仍可自己打开会话日志上传。
+- id: session-log-deepseek
+  name: '@deepseek-ai/dsh-session-log-deepseek'
+  config:
+    enabled: false
+- id: session-title-llm
+  name: '@deepseek-ai/dsh-session-title-first-prompt-llm'
+  disabled: true
+
+# 新会话默认进「一键排完」。
+- id: agent-preset-registry
+  name: '@deepseek-ai/dsh-agent-preset-registry'
+  config:
+    default: nlfm-auto

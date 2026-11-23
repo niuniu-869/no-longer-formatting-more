@@ -1,0 +1,551 @@
+/*
+ * 新会话页的三个功能入口和交件区，放在输入框正上方（conversation.input.dock），和输入框的卡片左右对齐。
+ * 底色、文字、边框用 dsh 的主题变量；选中用设计稿的量线蓝，标题用设计稿的宋体；红色只表示交错了。
+ */
+
+.dock {
+  --nlfm-blue: #0f8fb5;
+  --nlfm-red: #c8372a;
+  --nlfm-display: "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "SimSun", serif;
+  width: 100%;
+  color: var(--dsw-alias-label-primary);
+}
+
+:global(body[data-ds-dark-theme]) .dock {
+  --nlfm-blue: #4fb6d6;
+  --nlfm-red: #ef7f72;
+}
+
+.dock *,
+.dock *::before,
+.dock *::after {
+  box-sizing: border-box;
+}
+
+.doors {
+  width: 100%;
+  padding: 4px var(--dsh-composer-side-clearance, 16px) 6px;
+}
+
+.head {
+  margin: 0 0 8px 2px;
+  color: var(--dsw-alias-label-secondary);
+  font: 600 13px var(--nlfm-display);
+}
+
+.headHint {
+  margin-left: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font: 400 12px var(--dsw-font-family, system-ui, sans-serif);
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.door {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px 14px 13px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-base);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.door:hover:not(:disabled) {
+  border-color: var(--dsw-alias-border-l4);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.door:disabled {
+  cursor: progress;
+}
+
+.door.on {
+  border-color: var(--nlfm-blue);
+  box-shadow: inset 0 0 0 1px var(--nlfm-blue);
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.top b {
+  font: 900 17px/1.3 var(--nlfm-display);
+  letter-spacing: 0.02em;
+}
+
+.main .top b {
+  font-size: 18px;
+}
+
+.mark {
+  margin-left: auto;
+  padding: 0 7px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--nlfm-blue) 14%, transparent);
+  color: var(--nlfm-blue);
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.what {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.who {
+  margin-top: auto;
+  padding-top: 2px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* 选中的功能做什么：窄屏上卡片只剩名字，说明挪到这一行 */
+.picked1 {
+  display: none;
+  margin: 6px 0 0 2px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+/* ---------------------------------------------------------------- 交件区：两个位置 */
+
+.intake {
+  padding: 2px var(--dsh-composer-side-clearance, 16px) 8px;
+}
+
+.slots {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.slot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px 12px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-base);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.slot.over {
+  border-color: var(--nlfm-blue);
+  box-shadow: inset 0 0 0 1px var(--nlfm-blue);
+  background: color-mix(in srgb, var(--nlfm-blue) 6%, var(--dsw-alias-bg-base));
+}
+
+.slot.slotBad {
+  border-color: color-mix(in srgb, var(--nlfm-red) 60%, transparent);
+}
+
+.slotHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.slotHead b {
+  font: 900 15px/1.3 var(--nlfm-display);
+  letter-spacing: 0.02em;
+}
+
+.must,
+.may {
+  margin-left: auto;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.must {
+  background: color-mix(in srgb, var(--nlfm-blue) 14%, transparent);
+  color: var(--nlfm-blue);
+}
+
+.may {
+  background: color-mix(in srgb, var(--nlfm-blue) 10%, var(--dsw-alias-interactive-bg-hover));
+  color: var(--dsw-alias-label-primary);
+}
+
+.slotHint {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.drop {
+  display: grid;
+  place-items: center;
+  min-height: 52px;
+  padding: 8px 10px;
+  border: 1px dashed var(--dsw-alias-border-l4);
+  border-radius: 9px;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.drop:hover:not(:disabled) {
+  border-color: var(--nlfm-blue);
+  color: var(--nlfm-blue);
+}
+
+.over .drop {
+  border-color: var(--nlfm-blue);
+  color: var(--nlfm-blue);
+}
+
+.picked {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.file {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: 9px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  font-size: 12.5px;
+}
+
+.ext {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 22px;
+  border-radius: 5px;
+  background: var(--nlfm-blue);
+  color: var(--dsw-alias-bg-base);
+  font: 700 10.5px/1 var(--dsw-font-family, system-ui, sans-serif);
+  letter-spacing: 0.03em;
+}
+
+.fileName {
+  flex: 1 1 120px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.fileSize {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.kinds {
+  flex: none;
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--dsw-alias-bg-base);
+  box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l3);
+}
+
+.kinds button {
+  min-height: 26px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.kinds button[aria-pressed="true"] {
+  background: var(--nlfm-blue);
+  color: var(--dsw-alias-bg-base);
+  font-weight: 600;
+}
+
+.kindTag {
+  flex: none;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--nlfm-blue) 14%, transparent);
+  color: var(--nlfm-blue);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 22px;
+}
+
+.fileActs {
+  flex: none;
+  display: inline-flex;
+  gap: 3px;
+  margin-left: auto;
+}
+
+.fileActs button,
+.more {
+  min-height: 28px;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.fileActs button:hover:not(:disabled),
+.more:hover:not(:disabled) {
+  background: var(--dsw-alias-bg-base);
+  color: var(--nlfm-blue);
+}
+
+.moreRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.more {
+  align-self: flex-start;
+  padding-left: 4px;
+  color: var(--nlfm-blue);
+  font-weight: 500;
+}
+
+.schools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding-top: 2px;
+  font-size: 12px;
+}
+
+.schoolsHead {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.dim {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip,
+.chipOn {
+  min-height: 32px;
+  padding: 5px 12px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.chip:hover:not(:disabled) {
+  border-color: var(--nlfm-blue);
+}
+
+.chipOn {
+  border-color: var(--nlfm-blue);
+  background: color-mix(in srgb, var(--nlfm-blue) 14%, var(--dsw-alias-bg-base));
+  color: var(--nlfm-blue);
+  font-weight: 600;
+}
+
+.slotError {
+  margin: 0;
+  color: var(--nlfm-red);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.go {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.goText {
+  flex: 1;
+  min-width: 0;
+  margin: 0 0 0 2px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.start {
+  flex: none;
+  min-height: 38px;
+  padding: 8px 20px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-bg-base);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.start:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.drop:disabled,
+.chip:disabled,
+.fileActs button:disabled,
+.more:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.error {
+  margin: 4px 0 0 2px;
+  color: var(--dsw-alias-state-error-primary, #c8372a);
+  font-size: 12.5px;
+}
+
+.seat {
+  display: inline-block;
+  max-width: 100%;
+  min-width: 0;
+  margin-left: 6px;
+  overflow: hidden;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+/* 窄屏（含手机390×844）：触控尺寸≥38–44px，字号≥12px，三张卡片一行，两个交件位上下排 */
+@media (max-width: 640px) {
+  .doors,
+  .intake {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .headHint {
+    display: none;
+  }
+  .grid {
+    gap: 6px;
+  }
+  .door {
+    min-height: 44px;
+    justify-content: center;
+    padding: 10px 6px;
+    align-items: center;
+    text-align: center;
+  }
+  .top {
+    justify-content: center;
+  }
+  .top b,
+  .main .top b {
+    font-size: 14.5px;
+  }
+  .mark,
+  .what,
+  .who {
+    display: none;
+  }
+  .picked1 {
+    display: block;
+  }
+  .slots {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .slot {
+    padding: 10px 12px 11px;
+  }
+  .drop {
+    min-height: 54px;
+    font-size: 13px;
+  }
+  .chip,
+  .chipOn {
+    min-height: 38px;
+    padding: 7px 14px;
+    font-size: 13px;
+  }
+  .fileActs button,
+  .kinds button,
+  .more {
+    min-height: 36px;
+    padding: 5px 10px;
+    font-size: 12.5px;
+  }
+  .fileSize {
+    display: none;
+  }
+  .go {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .start {
+    width: 100%;
+    min-height: 44px;
+    font-size: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .door,
+  .slot {
+    transition: none;
+  }
+}
