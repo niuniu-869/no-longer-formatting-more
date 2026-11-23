@@ -20,6 +20,7 @@ import nodePath from 'node:path'
 import { type Block, type Doc, type Figure, type Footnote, type Heading, type Inline, inlineText, normText, type Part, type Table } from '../model.ts'
 import { type Align, findItem, type Profile } from '../profile.ts'
 import { applyProfileNumbering } from '../render/numbering.ts'
+import { applyRefContainerItalics } from '../render/ref-italic.ts'
 import { DECL_NAME, type Declaration, type DeclKey, declarationsFromDoc, declKeysInText, declOrder, declTemplate, declTitle, hasDeclLayout } from '../render/parts/declaration.ts'
 import { enLabel, GROUP_OF, orderParts, partTitle, resolveOrder, shiftAppendix, tocHeadings } from '../render/parts/plan.ts'
 import { stripLeadingParagraphWhitespace } from '../render/blocks/paragraph.ts'
@@ -837,9 +838,10 @@ export function exportDocx(rawDoc: Doc, profile: Profile, opts: ExportOptions = 
   const t0 = performance.now()
   // 和 PDF 排版一样：按档案重编各级标题编号，并按“全文/顺序”重排各部分先后（避免 PDF 改好了而 Word 还是原稿旧顺序和旧编号）
   const numbered = applyProfileNumbering(rawDoc, profile)
+  const refItalic = applyRefContainerItalics(numbered.doc, profile)
   const order = resolveOrder(profile)
-  const rawCoverOnly = numbered.doc.parts.filter((p) => order.group.get(p.kind) === 'cover' && p.kind !== 'declaration')
-  const rawDeclOnly = numbered.doc.parts.filter((p) => p.kind === 'declaration')
+  const rawCoverOnly = refItalic.doc.parts.filter((p) => order.group.get(p.kind) === 'cover' && p.kind !== 'declaration')
+  const rawDeclOnly = refItalic.doc.parts.filter((p) => p.kind === 'declaration')
   const resolvedDecl = resolveWordDeclParts(rawDeclOnly, rawCoverOnly.length > 0, profile)
   const coverParts = [...rawCoverOnly, ...resolvedDecl.parts]
     .map((p, i) => ({ p, i }))
@@ -849,10 +851,11 @@ export function exportDocx(rawDoc: Doc, profile: Profile, opts: ExportOptions = 
       return (ra < 0 ? 99 : ra) - (rb < 0 ? 99 : rb) || a.i - b.i
     })
     .map(({ p }) => p)
-  const { front, main } = orderParts(numbered.doc.parts, order)
-  const doc: Doc = { ...numbered.doc, parts: [...coverParts, ...front, ...main] }
+  const { front, main } = orderParts(refItalic.doc.parts, order)
+  const doc: Doc = { ...refItalic.doc, parts: [...coverParts, ...front, ...main] }
   const plan = planWord(profile, doc)
   for (const id of resolvedDecl.usedIds) plan.reader.used.add(id)
+  for (const id of refItalic.usedItemIds) plan.reader.used.add(id)
   const w = new Writer(doc, plan, opts)
   w.generated.push(...resolvedDecl.generated)
   w.warnings.push(...numbered.warnings, ...resolvedDecl.warnings, ...plan.warnings)

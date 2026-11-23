@@ -32,6 +32,8 @@ export function modeOfPreset(preset: string | undefined): Mode | undefined {
  * - decide：记下用户对“要你定的事”的选择（三个功能都有；只帮我查里是“规范和范文不一样”按哪个查）。
  */
 export const TOOL = {
+  /** 搜索学校/期刊官方格式规范并交用户确认（确认前不开始排版）。 */
+  search: 'nlfm_search_format',
   /** 第三版三段工具：准备、排版循环、交付。 */
   prepare: 'nlfm_prepare',
   loop: 'nlfm_loop',
@@ -51,9 +53,9 @@ export type ToolName = (typeof TOOL)[keyof typeof TOOL]
 
 /** 每个功能的排版员看得到哪些工具。 */
 export const MODE_TOOLS: Record<Mode, readonly ToolName[]> = {
-  auto: [TOOL.prepare, TOOL.loop, TOOL.deliver, TOOL.decide],
-  step: [TOOL.prepare, TOOL.loop, TOOL.deliver, TOOL.decide],
-  check: [TOOL.prepare, TOOL.loop, TOOL.deliver, TOOL.decide],
+  auto: [TOOL.search, TOOL.prepare, TOOL.loop, TOOL.deliver, TOOL.decide],
+  step: [TOOL.search, TOOL.prepare, TOOL.loop, TOOL.deliver, TOOL.decide],
+  check: [TOOL.search, TOOL.prepare, TOOL.loop, TOOL.deliver, TOOL.decide],
 }
 
 // ---------------------------------------------------------------- 会话状态（SPEC 4.3）：面板只认这个形状
@@ -285,16 +287,18 @@ export interface IntakeFile {
  */
 export interface Intake {
   paper: IntakeFile
-  /** 学校的格式规范（docx、pdf、txt、md、html）。 */
+  /** 学校的格式规范（docx、doc、pdf、txt、md、html）。 */
   spec?: IntakeFile
-  /** 学校的格式模板或第二份规范说明（docx、pdf、txt、md、html）。 */
+  /** 学校的格式模板或第二份规范说明（docx、doc、pdf、txt、md、html）。 */
   template?: IntakeFile
-  /** 范文（pdf 或 docx）：只量版式，不读文字。 */
+  /** 范文（pdf、docx 或 doc）：只量版式，不读文字。 */
   sample?: IntakeFile
   /** 没交格式文件时，用户选的内置格式（引擎 BUILTIN_PROFILES 的 id）。 */
   profile?: string
   /** 选的内置格式的名字（给人看）。 */
   profileName?: string
+  /** 没交格式文件也没选内置学校时，用户要求排版员联网检索并交他确认的学校/期刊名。 */
+  searchQuery?: string
   at: number
 }
 

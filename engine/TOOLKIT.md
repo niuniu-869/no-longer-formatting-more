@@ -13,8 +13,8 @@ nlfm label read/raw.json --out labels.json --pending pending.json --json
 nlfm assemble read/raw.json labels.json --out doc.json --json
 ```
 
-- **`docx-format`**：直接解析Word文档的OOXML结构（不执行任何宏），输出页面尺寸与分节、页边距、页眉页脚、样式继承链、文档默认格式、逐段最终生效样式及来源、自动编号与大纲级别、Word批注（`comments`及其锚点段落与锚点文字）、表格、文本框及图形文字。`--paras`接收从1起始的段落序号范围。
-- **`ingest`**：读取`docx`或Markdown原稿，原样保留正文字符；未能解析的对象（如复杂嵌入式图形）逐处记录在返回JSON的`missed`数组中。
+- **`docx-format`**：直接解析Word文档（`docx`与`doc`）的结构（不执行任何宏），输出页面尺寸与分节、页边距、页眉页脚、样式继承链、文档默认格式、逐段最终生效样式及来源、自动编号与大纲级别、Word批注（`comments`及其锚点段落与锚点文字）、表格、文本框及图形文字。`--paras`接收从1起始的段落序号范围。
+- **`ingest`**：读取`docx`、老式`doc`或Markdown原稿，原样保留正文字符；未能解析的对象（如复杂嵌入式图形）逐处记录在返回JSON的`missed`数组中。
 - **`label`与`assemble`**：`label`给出启发式初筛标签与拿不准的`pending.json`候选；合并确认后的`labels.json`传入`assemble`即可装配出标准文档模型`doc.json`。
 
 ## 2. 本机字体自动发现与诊断（`fonts`）

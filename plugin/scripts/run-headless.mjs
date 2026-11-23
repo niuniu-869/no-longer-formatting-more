@@ -52,6 +52,7 @@ const sha256 = async (f) => createHash('sha256').update(await readFile(f)).diges
 const specSha = spec ? await sha256(resolve(spec)) : undefined
 if (reuse && !sample && prior?.format?.sampleFile && existsSync(join(reuse, prior.format.sampleFile))) sample = join(reuse, prior.format.sampleFile)
 const cacheDir = join(reuse ?? out, 'format-cache')
+const paperCacheDir = join(reuse ?? out, 'paper-cache')
 // 规范、范文留一份副本在本次 out 里（公开的学校文件），下一次 --reuse-format 指向这里时照用
 await mkdir(join(out, 'format-src'), { recursive: true })
 const specFile = spec ? `format-src/spec${extname(spec).toLowerCase()}` : undefined
@@ -102,6 +103,7 @@ const run = await new Promise((resolveRun) => {
       NLFM_ENGINE: process.env.NLFM_ENGINE ?? resolve(process.cwd(), 'engine/src/index.ts'),
       NLFM_MODE: mode,
       NLFM_FORMAT_CACHE: cacheDir,
+      NLFM_PAPER_CACHE: process.env.NLFM_PAPER_CACHE ?? paperCacheDir,
       ...(reuse ? { NLFM_REUSE_FORMAT_DIR: reuse } : {}),
       ...(profile ? { NLFM_PROFILE: profile } : {}),
       // 调用方绑定的输入（P13 第 1 类）：论文、规范、范文就是这几个文件，模型传的参数换不掉

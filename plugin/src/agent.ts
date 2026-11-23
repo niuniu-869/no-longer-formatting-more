@@ -25,6 +25,7 @@ import { initialState } from './rounds.ts'
 import { extOf, PAPER_EXTS as PAPER_EXTS_OF, SAMPLE_EXTS, SPEC_EXTS } from './intake.ts'
 import { type BoundInputs, boundFromEnv, combineFormatSpecs, formatFilesProblem } from './inputs.ts'
 import { hydrateStateFromDir } from './index.ts'
+import { markSearchedCandidateConfirmed, resolveSearchedSpecForPrepare, SEARCH_ASK_ID, searchFormatSpec } from './search-format.ts'
 import { type Intake, type IntakeFile, MODE_LABELS, MODE_TOOLS, MODES, type Mode, PROGRESS_SERVICE, type SessionState, STATE_SERVICE, TOOL, type ToolName } from './shared.ts'
 import {
   buildPaper, builtinProfiles, checkOnly, checkWord, chooseFormat, decide, deliver, ensureSelftest, type Fanout, FILES, honestOf, labelParts, load, openAsks, type PaperInput, prepare, readPaper, recognizePdf, runAuto, selfTest, setCover, type Work, typesetLoop,
@@ -44,6 +45,7 @@ export interface Config {
   childTools: 'none' | 'inherit'
   childModel: string
   reasoningEffort: string
+  childReasoningEffort?: string
   hideHostTools: boolean
   fonts: string
   profile: string
@@ -55,6 +57,7 @@ export const Config: z<Config> = z.object({
   childTools: z.union([z.const('none'), z.const('inherit')]).default('inherit').description('workflow 子 agent 使用工作目录工具；workflow 类工具仍会被屏蔽。'),
   childModel: z.string().default('').description('子 agent 用的模型（agent() 的 model 选项）；留空继承排版员的模型。注意：换了模型的子 agent 不再继承推理强度，回落到适配器默认（DeepSeek 是 high），要配合 reasoningEffort。'),
   reasoningEffort: z.string().default('').description('非空时，本作用域内每个 agent（排版员和它的子 agent）的每次请求都强制用这个推理强度（agent/request 瀑布）。'),
+  childReasoningEffort: z.string().default('').description('非空时覆盖子 agent 的推理强度；留空时若父会话为 max，子 agent 自动降为 low 以免多轮工具调用消耗巨额思考 Token。'),
   hideHostTools: z.boolean().default(true).description('排版员看不到宿主全局注册的工具（按名字屏蔽）。'),
   fonts: z.string().default('').description('字体目录；留空读环境变量 NLFM_FONTS。'),
   profile: z.string().default('').description('内置档案的 id；留空时按用户说的学校选，用户没说就从论文上认，认不出来问用户。不默认任何学校。'),
@@ -113,14 +116,14 @@ function profileRule(profiles: readonly ProfileInfo[], tool: string, where: stri
   const list = profiles.length ? profiles.map((p) => `${p.name}（${p.id}）`).join('、') : '（引擎还没加载，清单见工具报错）'
   return [
     `内置的格式有：${list}。`,
-    `用户说了学校（或者档案id），调用 ${tool} 时把对应的id放进 profile；用户没说，就不带 profile，工具会按${where}上的校名去认。`,
-    '认不出来时工具会报错并列出内置的格式：这时问用户一次用哪一种，用户答了再带上 profile 重新调用。不要替用户默认任何一所学校。',
+    `用户说了内置学校（或者档案id），调用 ${tool} 时把对应的id放进 profile；若用户要求的学校或期刊不在内置清单里、且没有上传格式文件（比如用户请排版员上网搜某校或某期刊格式要求，或新会话页交代先搜索官方格式规定），先调用 ${TOOL.search} 上网检索官方格式规定，把搜到的名称、来源链接和核心格式要求列给用户确认，等用户明确确认后再调用 ${tool}！绝不在用户确认前直接开排。`,
+    `用户既没传格式文件也没说学校时，不带 profile 调用 ${tool}，工具会按${where}上的校名认内置格式；认不出来时问用户是要你帮他上网搜该校规定，还是他自己传一份格式文件，不要替用户默认任何一所学校。`,
   ].join('')
 }
 
 /** 用户在新会话页的两个位置交了文件时，排版员怎么做。 */
 function intakeRule(tool: string): string {
-  return `用户可能是在新会话页的两个位置交的文件（“论文”和“格式要求”，或者在“格式要求”里选了学校），消息里会写明哪个文件是什么、格式按什么：这些已经记在会话里，直接调用 ${tool}，不用带 file、profile、spec、sample，也不用再问用户学校。`
+  return `用户可能是在新会话页的两个位置交的文件（论文和格式要求，或在格式要求里选了内置学校）：若消息写明按已知格式排且不是让搜索，直接调用 ${tool}，不用带 file、profile、spec、sample；若消息写明请先帮我搜索官方格式规范并列出规范来源和主要要求确认，必须先调用 ${TOOL.search}，展示来源与要点等用户确认后再调用 ${tool}。`
 }
 
 export function typesetterPrompt(mode: Mode, profiles: readonly ProfileInfo[] = []): string {
@@ -296,10 +299,19 @@ export function apply(ctx: Context, config: Config): void {
   const ours = new Set<string>(Object.values(TOOL))
   const hostTools = ctx.tools.schemas().map((t) => t.name).filter((n) => !ours.has(n) && !RESERVED.has(n))
 
-  if (config.reasoningEffort) {
-    const effort = config.reasoningEffort
-    ctx.on('agent/request', async (_payload, next) => ({ ...(await next()), reasoningEffort: effort as never }))
-  }
+  const explicitChildEffort = config.childReasoningEffort || process.env.NLFM_CHILD_EFFORT || ''
+  ctx.on('agent/request', async (payload, next) => {
+    const req = await next()
+    const baseEffort = config.reasoningEffort || (req as { reasoningEffort?: string }).reasoningEffort || ''
+    const child = isChildAgent((payload as { agent?: unknown } | undefined)?.agent)
+    if (child) {
+      if (explicitChildEffort) return { ...req, reasoningEffort: explicitChildEffort as never }
+      // DeepSeek 适配器（off | low | high | max）下父会话设了 max 时，子 agent 自动降为 low，避免多轮工具调用消耗巨额思考 Token
+      if (baseEffort === 'max') return { ...req, reasoningEffort: 'low' as never }
+    }
+    if (config.reasoningEffort) return { ...req, reasoningEffort: config.reasoningEffort as never }
+    return req
+  })
 
   /** 这个会话的工作环境：会话自己的子目录、会话状态、派子 agent 的办法。 */
   async function workOf(exec: ToolExecution): Promise<{ w: Work; agent: Agent; cwd: string }> {
@@ -348,6 +360,7 @@ export function apply(ctx: Context, config: Config): void {
       url: (file) => `api/nlfm/file?session=${encodeURIComponent(session)}&name=${encodeURIComponent(file)}`,
       agentic: true,
       cacheDir: process.env.NLFM_FORMAT_CACHE || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'nlfm', 'format-cache'),
+      paperCacheDir: process.env.NLFM_PAPER_CACHE || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'nlfm', 'paper-cache'),
     }
     return { w, agent, cwd }
   }
@@ -629,10 +642,27 @@ export function apply(ctx: Context, config: Config): void {
         (!m && !files.sample && !!templateCanBeSample)
       return { ...specPart, ...samplePart, sameAllowed }
     }
-    if (args.spec || args.sample) return formatInputs(exec, cwd, args.spec, args.sample)
+      if ( args.spec || args.sample) return formatInputs(exec, cwd, args.spec, args.sample)
     if (args.profile) return { profile: args.profile }
     const profile = intake?.profile || config.profile
-    return profile ? { profile } : {}
+    if (profile) return { profile }
+    const searched = await resolveSearchedSpecForPrepare(await engine(), w.dir, w.state.get())
+    if (searched.status === 'confirmed' && searched.spec) {
+      return {
+        spec: searched.spec,
+        ...(searched.specName ? { specName: searched.specName } : {}),
+        ...(searched.sample ? { sample: searched.sample } : {}),
+        ...(searched.sampleName ? { sampleName: searched.sampleName } : {}),
+        ...(searched.sameAllowed ? { sameAllowed: true } : {}),
+      }
+    }
+    if (searched.status === 'pending' && searched.candidate) {
+      throw new Error(`搜到的格式规范「${searched.candidate.title}」还在等用户确认：请先把来源链接和主要格式要求发给用户，等用户明确确认（点右侧面板“确认用这份规范排”或在对话回复确认后调 ${TOOL.decide}）再调用 ${TOOL.prepare}`)
+    }
+    if (searched.status === 'none' && intake?.searchQuery) {
+      throw new Error(`用户要求先搜索「${intake.searchQuery}」的官方格式规范并给他确认：请先调用 ${TOOL.search}（query="${intake.searchQuery}"），把搜到的来源和主要要求给用户确认后再调用 ${TOOL.prepare}`)
+    }
+    return {}
   }
 
   async function paperInput(exec: ToolExecution, cwd: string, exts: readonly string[], file: string | undefined, intake: IntakeFile | undefined, bound?: BoundInputs): Promise<PaperInput | undefined> {
@@ -647,15 +677,49 @@ export function apply(ctx: Context, config: Config): void {
     return rest
   }
 
+  let allowWebChildCount = 0
+  const searchCacheDir = process.env.NLFM_SEARCH_CACHE || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'nlfm', 'search-cache')
+
   const tools: Record<ToolName, () => ToolDefinition> = {
+    [TOOL.search]: () => defineTool({
+      name: TOOL.search,
+      description: '联网检索学校学位论文或期刊投稿的官方格式规范，整理出规范名称、来源链接（URL）和核心格式要求，并在右侧面板生成确认卡片交给用户确认。注意：搜完必须停下让用户确认，用户确认前严禁调用 nlfm_prepare 或 nlfm_loop。',
+      parameters: {
+        query: { type: 'string', description: '要搜索的目标高校学位论文或学术期刊名称；不传时默认用交件区填写的搜索词' },
+        refresh: { type: 'boolean', description: '用户觉得搜到的版本不对、要求重新搜索时传 true 跳过本地缓存' },
+      },
+      output: jsonOutput,
+      async execute(args, exec) {
+        const { w } = await workOf(exec)
+        const query = (args.query ?? w.state.get().intake?.searchQuery ?? '').trim()
+        return withActiveStage(w, TOOL.search, `正在搜索「${query || '目标学校'}」官方格式规范`, async () => {
+          const res = await guarded(w, '搜索格式规范', () =>
+            searchFormatSpec(w, {
+              query,
+              ...(args.refresh ? { refresh: true } : {}),
+              searchCacheDir,
+              runWithWebTools: async (fn) => {
+                allowWebChildCount += 1
+                try {
+                  return await fn()
+                } finally {
+                  allowWebChildCount = Math.max(0, allowWebChildCount - 1)
+                }
+              },
+            }),
+          )
+          return asJson(res)
+        })
+      },
+    }),
     [TOOL.prepare]: () => defineTool({
       name: TOOL.prepare,
       description: '第三版第一段 准备：一键排完和一步步来并发读入论文、拆格式；只帮我查并发准备PDF/Word和拆格式。一步步来在这里停下给用户看格式项和要定的事。',
       parameters: {
-        file: { type: 'string', description: '论文或要查的PDF/docx文件名；不给就用新会话页交的或最近附件' },
+        file: { type: 'string', description: '论文或要查的PDF/docx/doc文件名；不给就用新会话页交的或最近附件' },
         profile: { type: 'string', description: '内置格式id；不给就按输入文件前部认' },
         spec: { type: 'string', description: '学校格式规范文件名' },
-        sample: { type: 'string', description: '范文PDF或模板docx文件名' },
+        sample: { type: 'string', description: '范文PDF或模板docx/doc文件名' },
       },
       output: jsonOutput,
       async execute(args, exec) {
@@ -663,7 +727,7 @@ export function apply(ctx: Context, config: Config): void {
         const exts = w.mode === 'check' ? PDF_EXTS : PAPER_EXTS
         const bound = boundFromEnv()
         const input = await paperInput(exec, cwd, exts, args.file, w.state.get().intake?.paper, bound)
-        if (!input) throw new Error(w.mode === 'check' ? '没有找到要查的论文：请把PDF或docx作为附件发过来' : '没有找到论文：请把docx或md作为附件发过来')
+        if (!input) throw new Error(w.mode === 'check' ? '没有找到要查的论文：请把PDF、docx或doc作为附件发过来' : '没有找到论文：请把docx、doc或md作为附件发过来')
         titleAfter(agent, input.name)
         return withActiveStage(w, TOOL.prepare, w.mode === 'check' ? '第1段·准备：读取文件与拆解格式要求' : '第1段·准备：并发读入论文与拆解格式要求', async () => {
           const fmt = await guarded(w, '准备', async () => checkedFormat(input, await formatChoice(w, exec, cwd, w.state.get().intake, args, bound)))
@@ -789,8 +853,8 @@ export function apply(ctx: Context, config: Config): void {
       async execute(args, exec) {
         const { w, cwd } = await workOf(exec)
         const input = await findInput(exec, cwd, PDF_EXTS, args.file, w.state.get().intake?.paper)
-        if (!input) throw new Error('没有找到要查的文件：请把PDF或docx作为附件发过来')
-        if (/\.docx$/i.test(input.path)) return asJson({ skipped: true, why: '交来的是Word，没有页面可认；直接调用nlfm_check' })
+        if (!input) throw new Error('没有找到要查的文件：请把PDF、docx或doc作为附件发过来')
+        if (/\.(docx|doc)$/i.test(input.path)) return asJson({ skipped: true, why: '交来的是Word，没有页面可认；直接调用nlfm_check' })
         return asJson(await guarded(w, '认PDF', () => recognizePdf(w, input)))
       },
     }),
@@ -814,10 +878,10 @@ export function apply(ctx: Context, config: Config): void {
           const bound = boundFromEnv()
           const input = await paperInput(exec, cwd, PDF_EXTS, args.file, intake?.paper, bound)
             ?? ((await stat(join(w.dir, FILES.input)).catch(() => undefined))?.isFile() ? { path: join(w.dir, FILES.input), name: basename(join(w.dir, FILES.input)) } : undefined)
-          if (!input) throw new Error('没有找到要查的论文：请把PDF或docx作为附件发过来')
+          if (!input) throw new Error('没有找到要查的论文：请把PDF、docx或doc作为附件发过来')
           titleAfter(agent, input.name)
           const fmt = await checkedFormat(input, await formatChoice(w, exec, cwd, intake, args, bound))
-          if (/\.docx$/i.test(input.path)) return asJson(await guarded(w, '检查', () => checkWord(w, input, fmt)))
+          if (/\.(docx|doc)$/i.test(input.path)) return asJson(await guarded(w, '检查', () => checkWord(w, input, fmt)))
           return asJson(await guarded(w, '检查', () => checkOnly(w, input, fmt)))
         })
       },
@@ -876,6 +940,10 @@ export function apply(ctx: Context, config: Config): void {
         return withActiveStage(w, TOOL.decide, '正在保存你的修改并更新版式', async () => {
           const e = await engine()
           const r = decide(w, args.choices ?? [])
+          const searchDecision = (args.choices ?? []).find((c) => c.ask === SEARCH_ASK_ID)
+          if (searchDecision) {
+            await markSearchedCandidateConfirmed(w.dir, searchDecision.option === 'confirm')
+          }
           const cover = args.cover?.length ? await setCover(w, e, args.cover) : undefined
           let editedItems: { id: string; part: string; prop: string; say: string }[] | undefined
           if (args.edits?.length) {
@@ -923,11 +991,16 @@ export function apply(ctx: Context, config: Config): void {
             ...r,
             ...(cover ? { cover } : {}),
             ...(editedItems ? { edits: editedItems } : {}),
+            ...(searchDecision ? { confirmedSearchedSpec: searchDecision.option === 'confirm' } : {}),
             rebuild: anyChange && builtBefore,
             rebuilt: false,
-            message: editedItems?.length
-              ? (builtBefore ? '已记下格式修改；用户确认继续后调用 nlfm_loop 会按新格式重排。' : '已记下格式修改；接下来调用 nlfm_loop 排第一遍时会自动用上。')
-              : '已记下你的选择。',
+            message: searchDecision
+              ? (searchDecision.option === 'confirm'
+                  ? '已确认采用搜到的格式规范；现在可调用 nlfm_prepare 开始准备与拆解格式。'
+                  : '已记下不使用这份检索规范；请让用户上传格式规范文件或换一个关键词重新搜索。')
+              : editedItems?.length
+                ? (builtBefore ? '已记下格式修改；用户确认继续后调用 nlfm_loop 会按新格式重排。' : '已记下格式修改；接下来调用 nlfm_loop 排第一遍时会自动用上。')
+                : '已记下你的选择。',
           })
         })
       },
@@ -956,6 +1029,7 @@ export function apply(ctx: Context, config: Config): void {
     const deny = agent.ctx.tools.schemas(agent).map((s) => s.name).filter((n) => {
       if (RESERVED.has(n)) return false
       if (config.childTools === 'none') return true
+      if (allowWebChildCount <= 0 && /^web_/i.test(n)) return true
       return /workflow|subagent|delegate|fork|agent|^nlfm_/i.test(n)
     })
     if (deny.length) agent.ctx.effect(() => agent.ctx.tools.restrict({ deny }), 'nlfm: child tool mask')

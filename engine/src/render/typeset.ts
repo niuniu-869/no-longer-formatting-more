@@ -64,6 +64,7 @@ import { printFlow, type StyledItem } from './pipeline.ts'
 // 正文流里的脚注、公式：排（printBody）和对照（alignBody）见 footnote.ts
 import { alignBody, printBody } from './footnote.ts'
 import { applyProfileNumbering, type NumberingChange } from './numbering.ts'
+import { applyRefContainerItalics, wantsRefContainerItalic } from './ref-italic.ts'
 
 /** 成品的一页。 */
 export interface PageInfo {
@@ -196,6 +197,9 @@ const DEFAULT_FORMATS: Record<'front' | 'main', NumberFormat> = { front: 'upper-
 export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): Promise<TypesetResult> {
   const numbered = applyProfileNumbering(doc, profile)
   doc = numbered.doc
+  const refItalic = applyRefContainerItalics(doc, profile)
+  doc = refItalic.doc
+  for (const it of wantsRefContainerItalic(profile).explicitItems) noteItemUse(it)
   // 排版前查缺字：缺的字找字体顶上，哪儿都没有的换成占位字，排完逐处列进 review（glyphs.ts）
   const glyphs = prepareGlyphs(doc, profile, opts.fonts)
   doc = glyphs.doc

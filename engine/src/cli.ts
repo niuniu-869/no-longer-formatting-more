@@ -1,6 +1,6 @@
 // 命令行 nlfm。子命令的输入输出都是文件；--json 时把结果以 JSON 打到标准输出。
 //
-//   nlfm ingest <论文.docx|论文.md> --out <raw.json> [--images <目录>] [--json]
+//   nlfm ingest <论文.docx|论文.doc|论文.md> --out <raw.json> [--images <目录>] [--json]
 //   nlfm label <raw.json> --out <labels.json> [--pending <pending.json>] [--json]
 //   nlfm render <doc.json> --profile <名字或文件> --out <out.pdf> [--map <map.json>] [--fonts <目录>] [--chrome <路径>] [--whole] [--json]
 //   nlfm assemble <raw.json> <labels.json> --out <doc.json> [--json]
@@ -35,7 +35,7 @@ import { renderPages, parsePageList } from './pages.ts'
 import { components } from './components.ts'
 
 const USAGE = `用法：
-  nlfm ingest <论文.docx|论文.md> --out <raw.json> [--images <目录>] [--json]
+  nlfm ingest <论文.docx|论文.doc|论文.md> --out <raw.json> [--images <目录>] [--json]
   nlfm label <raw.json> --out <labels.json> [--pending <pending.json>] [--json]
   nlfm render <doc.json> --profile <名字或文件> --out <out.pdf> [--map <map.json>] [--fonts <目录>] [--chrome <路径>] [--whole] [--json]
   nlfm assemble <raw.json> <labels.json> --out <doc.json> [--json]
@@ -44,7 +44,7 @@ const USAGE = `用法：
   nlfm try-page --items <items.json> [--parts 一级标题,正文,...] [--fonts <目录>] [--out <目录>] [--json]
   nlfm fonts [--fonts <目录>] [--stage <输出目录>] [--json]
   nlfm pages <file.pdf> --pages <1-4,7> --out <目录> [--dpi <n>] [--sheet]
-  nlfm docx-format <文件.docx> [--json] [--paras <起-止>]
+  nlfm docx-format <文件.docx|文件.doc> [--json] [--paras <起-止>]
   nlfm components [--json]
   nlfm check <file.pdf> --profile <名字或文件> [--map <map.json>] [--foreign] [--map-only] [--labeling agent] [--json]
   nlfm profile <名字或文件> [--json]

@@ -121,7 +121,7 @@ const sanitizeSlot = (slot: string): string => {
  */
 export function tidySpecItem(e: Engine, it: FormatItem): { item: FormatItem; word?: WordSetting } {
   // 规范项，和代码从 Word 模板、Word 范文读出的项（照 Word 的设置写的，换算同规范项）
-  const wordTemplate = it.source.kind === 'sample' && !!it.source.ref && /\.docx$/i.test(it.source.ref.file)
+  const wordTemplate = it.source.kind === 'sample' && !!it.source.ref && /\.(docx|doc)$/i.test(it.source.ref.file)
   if (it.source.kind !== 'spec' && !wordTemplate) return { item: it }
   const notes: string[] = it.note ? [it.note] : []
   if (it.slot !== undefined && !/^[a-z0-9][a-z0-9-]*$/.test(it.slot)) it.slot = sanitizeSlot(it.slot)

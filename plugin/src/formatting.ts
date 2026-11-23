@@ -312,12 +312,14 @@ export function statsText(s: SampleStats, area: Area): string {
 
 // ---------------------------------------------------------------- 给子 agent 的任务
 
-export function areaPrompt(o: { area: Area; spec: string; stats: string; vocab: { parts: readonly string[]; props: readonly string[]; units: readonly string[] }; keys?: string; template?: string }): string {
+export function areaPrompt(o: { area: Area; spec: string; stats: string; vocab: { parts: readonly string[]; props: readonly string[]; units: readonly string[] }; keys?: string; template?: string; how?: string }): string {
+  // 前缀缓存布局：所有部位共用的规则、学校规范全文、模板共性摘要与通用做法统一放在最前面，
+  // 保证并发的 10+ 个拆格式子 agent 100% 共享前缀 KV 缓存；仅把当前子 agent 负责的部位名、键表和该部位范文数值放在末尾。
   return [
-    `你在帮排版员把一所学校的学位论文格式拆成格式项。你只管「${o.area.label}」这几个部位：${o.area.parts.join('、')}。`,
-    '材料有两份：一、学校规范原文（按段编号；表格一行一段，格子之间用“ | ”隔开）；二、范文排出来的量测数值（代码量的，单位磅，按部位整理）。范文数值会由代码直接写成 source=sample 的格式项，你不要转写或臆测。',
-    '要求：',
-    '- 一条格式项是一个部位的一个属性。part 只能用上面这几个部位；prop 只能用：' + o.vocab.props.join('、') + '；unit 只能用：' + o.vocab.units.join('、') + '。',
+    '你在帮排版员把一所学校或期刊的论文格式要求拆成结构化格式项。',
+    '材料有两份：一、学校/期刊规范原文（按段编号；表格一行一段，格子之间用“ | ”隔开）；二、范文排出来的量测数值（代码量的，单位磅，按部位整理）。范文数值会由代码直接写成 source=sample 的格式项，你不要转写或臆测。',
+    '通用提取要求：',
+    '- 一条格式项是一个部位的一个属性。part 只能用末尾指定的本任务负责部位；prop 只能用：' + o.vocab.props.join('、') + '；unit 只能用：' + o.vocab.units.join('、') + '。',
     '- say 用规范自己的说法（如“小三号”“黑体”“居中”“固定值 20 磅”“段前 0.5 行”），一条只说这一个属性。',
     '- 你只交 source=spec 的项：clause 写段号如“[5]”，quote 从规范原文里逐字抄一句连续的原话，一个字都不能改、不能省略。不要交 sample/default；范文实测和通用默认由代码直接补。',
     '- value 一律写成字符串，valueType 说明它是 number、string 还是 boolean。数照规范原话的数和单位写，不要自己换算（换算由代码做）：',
@@ -333,25 +335,28 @@ export function areaPrompt(o: { area: Area; spec: string; stats: string; vocab: 
     '  页眉的内容（part 页眉，prop 内容）：odd:甲,even:乙。甲、乙取 part（这一部分的标题，如章标题）、title（论文题目）、none（不写）或 text:固定文字（如 text:××大学硕士学位论文）；奇偶页一样就只写一个（如 part）。',
     '  页码的页码格式：front:甲,main:乙（front 是摘要、目录这些前置部分，main 是正文和后面的部分），甲、乙取 upper-roman（大写罗马数字）、lower-roman（小写罗马数字）、arabic（阿拉伯数字）。',
     '  声明页的内容（part 声明页，prop 内容，slot 取 original 原创性声明、copyright 著作权使用声明、ai 人工智能工具声明）是那一份声明整页的模板文字，排版器逐行照排：每行写成“种类|文字”，种类取 T 标题、P 正文、H 小标题、K 楷体栏目名、S 签名栏、D 日期栏，行与行之间换行（如“T|学位论文原创性声明”换行“P|本人郑重声明……”换行“S|作者签名：”换行“D|日期：　年　月　日”）。只是记下规范对声明的要求（要签名、要日期、标题叫什么）的，不要用这三个 slot，prop 写“其他”。',
-    '- 位置、线型要的是数（距纸边多远、线多粗）：规范只写了文字说明的（“页码在页脚居中”“页眉线用文武线”“三线表”），prop 写“其他”，value 照抄原话。',
+    '- 位置、线型要的是数（距纸边多远、线多粗）：规范只写了文字说明的（“页码在页脚居中”“页眉线用文武线”“三线表”“英文参考文献中的期刊名和书名用斜体”），prop 写“其他”，value 照抄原话。',
     '- 拿不准的：规范对这一项给了两种写法任选、前后两处说得不一样、或者说法含糊得定不下一个值，value 先写你认为最该用的那种，unsure 写一句拿不准在哪；有另一种取法时 altSay、altValue、altUnit 写另一种，altQuote 逐字抄另一种依据的原话（和 quote 是同一句就照抄 quote）。排版员会把这些汇总起来问用户一次。只报会改变排出来的样子的（字号、字体、加粗、对齐、行距、间距、编号和页码的写法这类）；字数、篇数、印刷装订这类排版管不着的不报。拿得准的，这几栏都留空字符串。规范给了一个范围不算拿不准。',
     '- level 只给分级的（如目录的第几级），其余写 0。slot 是同一部位同一属性分几处时的小名，只用小写英文字母、数字、连字符（如 title、label、cn、en），没有就空字符串。',
-    '- id 只用小写字母、数字、点和连字符，并以这个范围开头，如 ' + `${o.area.id}.xxx。`,
     '- 规范没写的不要为了补齐而编造；代码会用范文实测和 generic-cn 默认档案补齐。',
     '- 这几个部位规范一项都没写的：items 交空数组，在 notSpecified 里写理由，并逐字抄一句规范原话作依据（比如规范列出它管哪些内容的那一句）。规范写了的就交 items，notSpecified 不用填。',
     '  代码会在规范里找这几个部位的名字和格式用语（字号、字体、行距、厘米、point、margin……）同句或相邻句出现的地方：找到了就不接受“规范没写”，会把那几句退回给你拆成格式项。只是文字说明、落不到一个数的，prop 写“其他”、unit 写“无”、value 照抄原话。',
+    '- 只交本任务负责部位的格式项，宁少勿错；通过 structured_output 交。',
+    '',
+    '一、学校规范原文',
+    o.spec,
+    ...(o.template ? ['', '二、规范是 Word 模板：代码读到的节设置和样式（这些已经由代码成项，source=sample；规范文字写了的以文字为准）', o.template] : []),
+    ...(o.how ? [o.how] : []),
+    '',
+    `三、本任务负责的部位范围（「${o.area.label}」）`,
+    `- 你只管「${o.area.label}」这几个部位：${o.area.parts.join('、')}。`,
+    `- id 只用小写字母、数字、点和连字符，并以这个范围开头，如 ${o.area.id}.xxx。`,
     ...(o.keys ? [
       '- 排版器认的位置（部位/属性、级别、小名、前后部位）只有下面这些，交的项尽量落在这些位置上：一个部位的文字本身（正文、摘要正文、目录条目、参考文献条目）不写 slot；标题本身写在各级标题上，不写在正文上；摘要、目录、声明这类另起一页的部分自己的标题写 slot=title；英文那一处的字体写成西文字体。不在这张表上的要求照样交（规范写了就交），代码会如实告诉用户这一项排版器用不上、要他复核。',
       `  ${o.keys}`,
     ] : []),
-    '- 只交这几个部位的格式项，宁少勿错；通过 structured_output 交。',
-    '',
-    '一、学校规范原文',
-    o.spec,
-    '',
-    '二、范文的量测数值',
+    '- 范文的量测数值（本部位）：',
     o.stats,
-    ...(o.template ? ['', '三、规范是 Word 模板：代码读到的节设置和样式（这些已经由代码成项，source=sample；规范文字写了的以文字为准）', o.template] : []),
   ].join('\n')
 }
 

@@ -6,7 +6,7 @@
  */
 import { type DragEvent, type ReactNode, useEffect, useRef, useState } from 'react'
 import {
-  acceptOf, canBe, duplicateIntakeProblem, extOf, type FormatKind, FORMAT_EXTS, formatPhrase, formatProblem, guessFormatKind, missingFor, PAPER_EXTS, paperProblem, sameFileLike, START_LABEL, startText,
+  acceptOf, canBe, cleanSearchQuery, duplicateIntakeProblem, extOf, type FormatKind, FORMAT_EXTS, formatPhrase, formatProblem, guessFormatKind, isWordExt, missingFor, PAPER_EXTS, paperProblem, SAMPLE_EXTS, sameFileLike, START_LABEL, startText,
 } from '../intake.ts'
 import type { IntakeFile, Mode } from '../shared.ts'
 import css from './Hero.module.css'
@@ -27,6 +27,8 @@ export interface Draft<F extends Picked = Picked> {
   sample?: F
   /** 没交格式文件时选的内置学校。 */
   profile?: string
+  /** 没交格式文件也没选内置学校时，输入学校或期刊名让排版员检索并交用户确认。 */
+  searchQuery?: string
 }
 
 export interface SchoolProfile {
@@ -43,16 +45,17 @@ export interface IntakeHandlers {
   /** 在规范、模板、范文之间换角色。 */
   setKind(from: FormatKind, to: FormatKind): void
   setProfile(id: string | undefined): void
+  setSearchQuery?(query: string): void
   start(): void
 }
 
 export const PAPER_TITLE: Record<Mode, string> = { auto: '论文', step: '论文', check: '要查的论文' }
 const PAPER_HINT: Record<Mode, string> = {
-  auto: 'Word（docx）或Markdown原稿，正文一个字不改',
-  step: 'Word（docx）或Markdown原稿，正文一个字不改',
-  check: '排好的PDF或Word（docx）文档，只做检查，不改你的文件',
+  auto: 'Word（docx、doc）或Markdown原稿，正文一个字不改',
+  step: 'Word（docx、doc）或Markdown原稿，正文一个字不改',
+  check: '排好的PDF或Word（docx、doc）文档，只做检查，不改你的文件',
 }
-const FORMAT_HINT = '学校的格式规范或模板（docx、pdf、txt、md、html），或一篇已通过的范文（PDF或Word）；也可不传文件直接选下方内置学校'
+const FORMAT_HINT = '学校或期刊的规范/模板（docx、doc、pdf、txt、md、html）或范文；没有文件可选内置学校，或让排版员上网搜给你确认'
 const KIND_TEXT: Record<FormatKind, string> = { spec: '规范', template: '模板', sample: '范文' }
 const ALL_KINDS: readonly FormatKind[] = ['spec', 'template', 'sample']
 
@@ -87,12 +90,12 @@ export function IntakeView({ mode, draft, profiles, profilesError, errors, busy,
         <DropSlot
           slot="paper" title={PAPER_TITLE[mode]} badge="必交" hint={PAPER_HINT[mode]} accept={acceptOf(PAPER_EXTS[mode])}
           empty={!draft.paper} error={errors.paper} disabled={!!busy} onFiles={(fs) => on.add('paper', fs)}
-          emptyText={mode === 'check' ? '把PDF或docx拖到这里，或点这里选' : '把docx或md拖到这里，或点这里选'}
+          emptyText={mode === 'check' ? '把PDF、docx或doc拖到这里，或点这里选' : '把docx、doc或md拖到这里，或点这里选'}
         >
           {draft.paper && <FileRow file={draft.paper} which="paper" accept={acceptOf(PAPER_EXTS[mode])} disabled={!!busy} on={on} />}
         </DropSlot>
         <DropSlot
-          slot="format" title="格式要求" badge="二选一" hint={FORMAT_HINT} accept={acceptOf(FORMAT_EXTS)}
+          slot="format" title="格式要求" badge="三选一" hint={FORMAT_HINT} accept={acceptOf(FORMAT_EXTS)}
           empty={!hasFormat} error={formatError} disabled={!!busy} onFiles={(fs) => on.add('format', fs)}
           emptyText="规范、模板、范文拖到这里，或点这里选"
           more={hasFormat && formatCount < 3 ? '再加一份规范、模板或范文' : undefined}
@@ -100,13 +103,13 @@ export function IntakeView({ mode, draft, profiles, profilesError, errors, busy,
           {ALL_KINDS.map((k) => {
             const f = draft[k]
             if (!f) return null
-            // PDF 与 docx 均可在「规范 / 模板 / 范文」间一键切换角色；其余文本格式支持在「规范 / 模板」间切换
+            // PDF 与 Word（docx/doc）均可在「规范 / 模板 / 范文」间一键切换角色；其余文本格式支持在「规范 / 模板」间切换
             const ext = extOf(f.name)
-            const roleCandidates: readonly FormatKind[] = ext === '.pdf' || ext === '.docx' ? ALL_KINDS : ['spec', 'template']
+            const roleCandidates: readonly FormatKind[] = ext === '.pdf' || isWordExt(ext) ? ALL_KINDS : ['spec', 'template']
             const switchTargets = roleCandidates.filter((t) => t === k || (canUseFormatRole(f.name, t) && (!draft[t] || canUseFormatRole(draft[t]!.name, k))))
             const canSwitch = switchTargets.length > 1 && switchTargets.includes(k)
             return (
-              <FileRow key={k} file={f} which={k} accept={acceptOf(k === 'sample' ? ['.pdf', '.docx'] : FORMAT_EXTS)} disabled={!!busy} on={on}>
+              <FileRow key={k} file={f} which={k} accept={acceptOf(k === 'sample' ? SAMPLE_EXTS : FORMAT_EXTS)} disabled={!!busy} on={on}>
                 {canSwitch ? (
                   <span className={css.kinds} role="group" aria-label={`《${f.name}》是`}>
                     {switchTargets.map((x) => (
@@ -120,26 +123,51 @@ export function IntakeView({ mode, draft, profiles, profilesError, errors, busy,
             )
           })}
           {!hasFormat && (
-            <div className={css.schools} data-nlfm-schools="">
-              <span className={css.schoolsHead}>不传格式文件，就选内置学校：</span>
-              {profiles === undefined ? (
-                <span className={css.dim}>{profilesError ? `内置格式没取到：${profilesError}` : '正在读内置格式…'}</span>
-              ) : profiles.length === 0 ? (
-                <span className={css.dim}>还没有内置的学校格式，请上传规范或范文</span>
-              ) : (
-                <span className={css.chips} role="radiogroup" aria-label="内置的学校格式">
-                  {profiles.map((p) => (
-                    <button
-                      key={p.id} type="button" role="radio" aria-checked={draft.profile === p.id} data-nlfm-profile={p.id} disabled={!!busy}
-                      className={draft.profile === p.id ? css.chipOn : css.chip}
-                      onClick={() => on.setProfile(draft.profile === p.id ? undefined : p.id)}
-                    >
-                      {p.name}
+            <>
+              <div className={css.schools} data-nlfm-schools="">
+                <span className={css.schoolsHead}>不传格式文件，可选内置学校：</span>
+                {profiles === undefined ? (
+                  <span className={css.dim}>{profilesError ? `内置格式没取到：${profilesError}` : '正在读内置格式…'}</span>
+                ) : profiles.length === 0 ? (
+                  <span className={css.dim}>还没有内置的学校格式，请上传规范或输入学校名搜索</span>
+                ) : (
+                  <span className={css.chips} role="radiogroup" aria-label="内置的学校格式">
+                    {profiles.map((p) => (
+                      <button
+                        key={p.id} type="button" role="radio" aria-checked={draft.profile === p.id} data-nlfm-profile={p.id} disabled={!!busy}
+                        className={draft.profile === p.id ? css.chipOn : css.chip}
+                        onClick={() => on.setProfile(draft.profile === p.id ? undefined : p.id)}
+                      >
+                        {p.name}
+                      </button>
+                    ))}
+                  </span>
+                )}
+              </div>
+              <div className={css.searchSpec} data-nlfm-search-spec="">
+                <label className={css.schoolsHead} htmlFor="nlfm-search-spec-input">
+                  没有文件也没在上面？让排版员搜规范给你确认：
+                </label>
+                <div className={css.searchRow}>
+                  <input
+                    id="nlfm-search-spec-input"
+                    type="text"
+                    className={css.searchInput}
+                    data-nlfm-search-input=""
+                    disabled={!!busy}
+                    maxLength={120}
+                    placeholder="输入学校或期刊名，如：示例大学硕士学位论文、某期刊投稿"
+                    value={draft.searchQuery ?? ''}
+                    onChange={(e) => on.setSearchQuery?.(e.currentTarget.value)}
+                  />
+                  {draft.searchQuery && (
+                    <button type="button" className={css.searchClear} disabled={!!busy} onClick={() => on.setSearchQuery?.('')}>
+                      清空
                     </button>
-                  ))}
-                </span>
-              )}
-            </div>
+                  )}
+                </div>
+              </div>
+            </>
           )}
         </DropSlot>
       </div>
@@ -322,7 +350,7 @@ export function addFormat<F extends Picked>(d: Draft<F>, files: readonly F[], re
     next = { ...next, [target]: f }
   }
   if (next.spec || next.template || next.sample) {
-    const { profile: _p, ...rest } = next
+    const { profile: _p, searchQuery: _sq, ...rest } = next
     next = rest
   }
   return { draft: next, ...(bad.length ? { error: bad.join('；') } : {}) }
@@ -353,11 +381,11 @@ export function flipKind<F extends Picked>(d: Draft<F>, from: FormatKind, to: Fo
   return next
 }
 
-/** 界面显式点击切换格式角色时：PDF 与任意 docx 都可担任规范、模板或范文。 */
+/** 界面显式点击切换格式角色时：PDF 与任意 Word（docx/doc）都可担任规范、模板或范文。 */
 export function canUseFormatRole(name: string, kind: FormatKind): boolean {
   const ext = extOf(name)
   if (kind === 'spec' || kind === 'template') return FORMAT_EXTS.includes(ext)
-  return ext === '.pdf' || ext === '.docx'
+  return ext === '.pdf' || isWordExt(ext)
 }
 
 export function flipFormatRole<F extends Picked>(d: Draft<F>, from: FormatKind, to: FormatKind): Draft<F> {
@@ -466,10 +494,16 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
     },
     setProfile(id) {
       setDraft((d) => {
-        const { profile: _p, ...rest } = d
+        const { profile: _p, searchQuery: _sq, ...rest } = d
         return id ? { ...rest, profile: id } : rest
       })
       if (profilesError) setAttempt((n) => n + 1)
+    },
+    setSearchQuery(query) {
+      setDraft((d) => {
+        const { profile: _p, searchQuery: _sq, ...rest } = d
+        return query ? { ...rest, searchQuery: query } : rest
+      })
     },
     start() {
       void begin()
@@ -499,11 +533,13 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
       const spec = draft.spec ? await up(draft.spec, '规范') : undefined
       const template = draft.template ? await up(draft.template, '格式模板') : undefined
       let sample = draft.sample ? await up(draft.sample, '范文') : undefined
-      if (sample && extOf(sample.file.name) === '.docx' && !canBe(sample.file.name, 'sample')) {
-        const stem = sample.file.name.replace(/\.docx$/i, '')
-        sample = { ...sample, file: { ...sample.file, name: `${stem}（范文）.docx` } }
+      const sampleExt = sample ? extOf(sample.file.name) : ''
+      if (sample && isWordExt(sampleExt) && !canBe(sample.file.name, 'sample')) {
+        const stem = sample.file.name.replace(/\.(docx|doc)$/i, '')
+        sample = { ...sample, file: { ...sample.file, name: `${stem}（范文）${sampleExt}` } }
       }
       const hasFmt = !!(spec || template || sample)
+      const sq = cleanSearchQuery(draft.searchQuery)
       setBusy('正在交给排版员…')
       const r = await fetch(api(`intake?session=${encodeURIComponent(sessionId)}&mode=${mode}`), {
         method: 'POST',
@@ -514,6 +550,7 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
           ...(template ? { template: template.file } : {}),
           ...(sample ? { sample: sample.file } : {}),
           ...(!hasFmt && draft.profile ? { profile: draft.profile } : {}),
+          ...(!hasFmt && !draft.profile && sq.length >= 2 ? { searchQuery: sq } : {}),
         }),
       })
       const json = (await r.json()) as { ok: boolean; error?: string }
@@ -525,6 +562,7 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
         ...(template ? { template: template.file } : {}),
         ...(sample ? { sample: sample.file } : {}),
         ...(!hasFmt && draft.profile ? { profile: draft.profile, ...(profileName ? { profileName } : {}) } : {}),
+        ...(!hasFmt && !draft.profile && sq.length >= 2 ? { searchQuery: sq } : {}),
       })
       const content = [
         { type: 'text' as const, text },

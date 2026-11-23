@@ -28,6 +28,7 @@ import { contentDisposition, resolveSessionDownload } from './download.ts'
 import { type CheckReport, engine, engineUrl, type Profile, schoolProfiles } from './engine.ts'
 import type { Honest } from './honest.ts'
 import { parseIntake } from './intake.ts'
+import { markSearchedCandidateConfirmed, SEARCH_ASK_ID } from './search-format.ts'
 import { ProgressBus, progressStream } from './progress.ts'
 import { initialState } from './rounds.ts'
 import { API_PREFIX, formatCheckSummaryLine, type HonestSummary, MODES, type Mode, type Output, PLUGIN, PROGRESS_SERVICE, type SelfTestResult, type SessionState, STATE_SERVICE, summarizeCheckCounts } from './shared.ts'
@@ -167,7 +168,7 @@ export async function hydrateStateFromDir(dir: string | undefined, state: Sessio
   let changed = false
 
   if (!output && checkRaw) {
-    const isWord = checkRaw.pages === 0 || /\.docx$/i.test(state.paper.name ?? state.intake?.paper.name ?? '')
+    const isWord = checkRaw.pages === 0 || /\.(docx|doc)$/i.test(state.paper.name ?? state.intake?.paper.name ?? '')
     output = {
       pdf: isWord ? '' : `api/nlfm/file?session=${encodeURIComponent(state.session)}&name=${state.mode === 'check' ? 'input.pdf' : 'out.pdf'}`,
       ...(samplePdfUrl && !isWord ? { samplePdf: samplePdfUrl } : {}),
@@ -501,6 +502,10 @@ export function apply(ctx: Context, config: Config): void {
         if (!ask || (option !== null && !ask.options.some((o) => o.id === option))) return json({ ok: false, error: '没有这件事，或者没有这个选项' }, 404)
         const { chosen: _c, ...rest } = ask
         const state = store.apply(session, { op: 'ask', ask: option === null ? rest : { ...rest, chosen: option } })
+        if (body.ask === SEARCH_ASK_ID) {
+          const dir = await discoverSessionDir(ctx, store, session)
+          if (dir) await markSearchedCandidateConfirmed(dir, option === 'confirm')
+        }
         return json({ ok: true, state })
       },
     }), 'nlfm: answer route')

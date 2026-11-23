@@ -1,5 +1,6 @@
 // 面向子 agent 的 Word 格式报告。只读 OOXML，不执行宏或外部内容。
 import fs from 'node:fs'
+import { docFormatFallback, ensureDocAsDocx, extractDocComments } from './ingest/doc.ts'
 import { allText, descendants, kid, kids, onOff, parseXml, path, type XEl } from './ingest/xml.ts'
 import { readZip } from './ingest/zip.ts'
 
@@ -226,9 +227,19 @@ function parseCommentsFromXml(
   return { comments, byPara }
 }
 
-/** 提取 Word 文档中的所有批注（`word/comments.xml`）及其在正文中的锚点段落与锚点文字。 */
+function isZipBuffer(buf: Buffer): boolean {
+  return buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04
+}
+
+/** 提取 Word 文档中的所有批注（支持 .docx 的 `word/comments.xml` 以及各类 .doc 批注）。 */
 export function extractDocxComments(file: string): DocxComment[] {
-  const zip = readZip(fs.readFileSync(file))
+  const raw = fs.readFileSync(file)
+  if (!isZipBuffer(raw)) {
+    const converted = ensureDocAsDocx(file)
+    if (converted && converted !== file) return extractDocxComments(converted)
+    return extractDocComments(file)
+  }
+  const zip = readZip(raw)
   const docXml = readPart(zip, 'word/document.xml')
   if (!docXml) return []
   const commentsXml = readPart(zip, 'word/comments.xml')
@@ -237,7 +248,15 @@ export function extractDocxComments(file: string): DocxComment[] {
 
 export interface DocxFormatOptions { paras?: { start: number; end: number } }
 export function docxFormat(file: string, opts: DocxFormatOptions = {}): Any {
-  const zip = readZip(fs.readFileSync(file))
+  const raw = fs.readFileSync(file)
+  if (!isZipBuffer(raw)) {
+    const converted = ensureDocAsDocx(file)
+    if (converted && converted !== file) {
+      return { ...docxFormat(converted, opts), file }
+    }
+    return docFormatFallback(file, opts)
+  }
+  const zip = readZip(raw)
   const stylesXml = readPart(zip, 'word/styles.xml')
   const docXml = readPart(zip, 'word/document.xml')
   if (!docXml) throw new Error('DOCX 里没有 word/document.xml')

@@ -209,16 +209,16 @@ describe('交件区：两个位置', () => {
   ]
   const view = (mode: 'auto' | 'step' | 'check', draft: Draft, extra: Partial<Parameters<typeof IntakeView>[0]> = {}) =>
     renderToStaticMarkup(<IntakeView mode={mode} draft={draft} profiles={schools} errors={{}} on={noop} {...extra} />)
-  it('只帮我查：“要查的论文”写明支持PDF或Word，“格式要求”标二选一且支持html；不默认选学校', () => {
+  it('只帮我查：“要查的论文”写明支持PDF或Word，“格式要求”标三选一且支持html；不默认选学校', () => {
     const h = view('check', {})
     const t = text(h)
     expect(t).toContain('要查的论文')
     expect(t).toContain('PDF或Word')
     expect(t).toContain('格式要求')
-    expect(t).toContain('二选一')
+    expect(t).toContain('三选一')
     expect(t).toContain('html')
     expect(h.match(/data-nlfm-slot=/g)).toHaveLength(2)
-    expect(h).toMatch(/accept="\.pdf,\.docx"/)
+    expect(h).toMatch(/accept="\.pdf,\.docx,\.doc"/)
     for (const p of schools) expect(t).toContain(p.name)
     expect(h).not.toContain('aria-checked="true"')
     expect(h).toMatch(/data-nlfm-start=""[^>]*disabled|disabled=""[^>]*data-nlfm-start/)
@@ -266,12 +266,16 @@ describe('交件区：两个位置', () => {
     const t = text(view('check', {}, { errors: { paper: '旧版Word（.doc）读不了' } }))
     expect(t).toContain('旧版Word')
   })
-  it('一键排完和一步步来用同一个组件：论文位置收docx和md', () => {
+  it('一键排完和一步步来用同一个组件：论文位置收docx、doc和md，格式位置支持输入学校/期刊名让排版员搜索确认', () => {
     for (const m of ['auto', 'step'] as const) {
       const h = view(m, {})
       expect(text(h)).toContain('论文')
-      expect(h).toMatch(/accept="\.docx,\.md,\.markdown"/)
+      expect(h).toMatch(/accept="\.docx,\.doc,\.md,\.markdown"/)
+      expect(h).toContain('data-nlfm-search-input=""')
     }
+    const withSearch = view('auto', { paper: { name: 'legacy.doc', bytes: 2048 }, searchQuery: '示例理工大学硕士论文' })
+    expect(text(withSearch)).toContain('先搜索「示例理工大学硕士论文」官方规范给你确认')
+    expect(withSearch).not.toMatch(/disabled=""[^>]*data-nlfm-start/)
     expect(text(view('auto', {}))).toContain('开始排')
   })
   it('内置格式还没取到、取不到时说清楚', () => {

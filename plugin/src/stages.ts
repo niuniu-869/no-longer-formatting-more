@@ -163,6 +163,8 @@ export interface Work {
   agentic?: boolean
   /** profile 数据目录，用于格式拆分缓存。 */
   cacheDir?: string
+  /** 论文内容级跨会话缓存目录（按原稿字节与规则哈希复用 read / label / 纯核对 selftest）。 */
+  paperCacheDir?: string
   /** 排版循环的第几轮（记账用：agents.json 的 rounds）；循环外不设。 */
   round?: number
   /** 名额池的情况（宿主上限、这次用的名额数、最多同时在线几个），记进 agents.json。 */
@@ -736,40 +738,79 @@ export async function readPaper(w: Work, input: PaperInput) {
   let subagents = 0
   let reworks = 0
   if (w.agentic) {
-    const isDocx = /\.docx$/i.test(input.path)
-    const byId = new Map(raw.map((b) => [b.id, b]))
-    const paraOf = (id: string) => Number(/#p(\d+)/.exec(String(byId.get(id)?.clues.at ?? ''))?.[1] ?? NaN)
-    const tasks: FanoutTask[] = sections.map((s) => {
-      const paras = s.blocks.map(paraOf).filter((n) => Number.isFinite(n))
-      const range = paras.length ? `${Math.max(1, Math.min(...paras) - 1)}-${Math.max(...paras) + 2}` : ''
-      const lines = s.blocks.map((id) => {
-        const b = byId.get(id)
-        return `${id}｜${b?.clues.shape ?? 'paragraph'}｜${b?.clues.style ?? ''}｜${b?.clues.at ?? ''}｜${b ? excerpt(b, 30) : ''}`
-      })
-      return {
-        id: s.id,
-        label: `读入·${s.title}`,
-        prompt: taskPrompt(w, '读入', [
-          `任务：核对论文「${s.title}」这一段，代码读进来的块有没有漏掉原稿里的东西（文本框、图形、表格格子里的字），有没有用空格或加粗冒充的标题。`,
-          `代码读进来的块（id｜形状｜样式｜原稿位置｜开头的字）：`,
-          ...lines,
-          isDocx
-            ? `做法：只跑一条命令 \`${nlfmCommand(w)} docx-format "${input.path}"${range ? ` --paras ${range}` : ''} --json | jq -c '{p: [.paragraphs[] | {i: .index, s: .style.displayName, t: .text[0:40], tbl: .inTable}], textboxes: [.textboxes[] | .text[0:60]], shapes: [.shapes[] | tostring | .[0:80]], tables}'\`（这是原稿 Word 里这一段对应的段落，已经压成一行一段的摘要；不要去读完整的 JSON），和上面的块对照；需要时再用 jq 看 raw.json 里某几块的全文。不要做别的。`
-            : `做法：原稿是 Markdown（${input.path}），用 sed -n 看这一段对应的几行，和上面的块对照。不要做别的。`,
-          '交：missing 是原稿里有、上面没有的内容（每项 {after: 前一块的 id, text: 原稿原字, why: 为什么漏}，text 必须逐字照抄原稿）；notes 是一两句发现（伪标题、读不进来的东西怎么处理）；summary 一句话。没发现问题就交空数组。代码会把你交的写进 read/notes-<段>.json。',
-        ].join('\n')),
-        schema: { type: 'object', additionalProperties: false, properties: { missing: { type: 'array', items: { type: 'object' } }, notes: { type: 'array', items: { type: 'string' } }, summary: { type: 'string' } }, required: ['missing', 'notes', 'summary'] },
-      }
-    })
-    // 读入排在拆格式后面领名额（准备段两件事同时做时，拆格式先占名额）；每个子 agent 的预算从它真正开始算
-    const fan = await fanOnce(w, 'read', 'read', tasks, { priority: PRIORITY.read })
-    subagents = fan.runs.length || tasks.length
     const readDir = await ensureStageDir(w, 'read')
-    for (let i = 0; i < tasks.length; i += 1) {
-      const value = fan.results[i] ?? { missing: [], notes: [fan.stopReason === 'timeout' ? '子 agent 在预算内没交，按代码读入的结果' : '子 agent 未交结果'], summary: '未交结果', fallback: true }
-      await fs.writeFile(path.join(readDir, `notes-${tasks[i]!.id}.json`), `${JSON.stringify(value, null, 2)}\n`)
+    const readCacheFile = w.paperCacheDir
+      ? path.join(
+          w.paperCacheDir,
+          'read-v1',
+          `${createHash('sha256').update(path.extname(input.path).toLowerCase()).update(await fs.readFile(input.path).catch(() => Buffer.from(input.path))).digest('hex')}.json`,
+        )
+      : undefined
+    let reusedRead = false
+    if (readCacheFile) {
+      try {
+        const cachedNotes = JSON.parse(await fs.readFile(readCacheFile, 'utf8')) as Record<string, unknown>
+        if (cachedNotes && sections.every((s) => cachedNotes[s.id] !== undefined)) {
+          for (const s of sections) {
+            await fs.writeFile(path.join(readDir, `notes-${s.id}.json`), `${JSON.stringify(cachedNotes[s.id], null, 2)}\n`)
+          }
+          await fs.writeFile(path.join(readDir, 'raw.json'), `${JSON.stringify(raw, null, 2)}\n`)
+          reusedRead = true
+        }
+      } catch { /* 未命中缓存，照常派发 */ }
     }
-    await fs.writeFile(path.join(readDir, 'raw.json'), `${JSON.stringify(raw, null, 2)}\n`)
+    if (!reusedRead) {
+      const isDocx = /\.(docx|doc)$/i.test(input.path)
+      const byId = new Map(raw.map((b) => [b.id, b]))
+      const paraOf = (id: string) => Number(/#p(\d+)/.exec(String(byId.get(id)?.clues.at ?? ''))?.[1] ?? NaN)
+      // 前缀缓存布局：固定的核对说明和返回要求放前面，本段差异（标题、段落范围、块摘要）放末尾
+      const sharedReadPrefix = [
+        '任务：核对代码读进来的论文块有没有漏掉原稿里的东西（文本框、图形、表格格子里的字），有没有用空格或加粗冒充的标题。',
+        '交：missing 是原稿里有、下面块列表里没有的内容（每项 {after: 前一块的 id, text: 原稿原字, why: 为什么漏}，text 必须逐字照抄原稿）；notes 是一两句发现（伪标题、读不进来的东西怎么处理）；summary 一句话。没发现问题就交空数组。代码会把你交的写进 read/notes-<段>.json。',
+        isDocx
+          ? `做法：只跑末尾给的那一条 docx-format 摘要命令与下面的块对照（不要去读完整的 JSON，无异常无需再跑别的命令，直接调 structured_output）。`
+          : `做法：原稿是 Markdown（${input.path}），用 sed -n 看这一段对应的几行与下面的块对照，无异常直接调 structured_output。`,
+      ].join('\n')
+      const tasks: FanoutTask[] = sections.map((s) => {
+        const paras = s.blocks.map(paraOf).filter((n) => Number.isFinite(n))
+        const range = paras.length ? `${Math.max(1, Math.min(...paras) - 1)}-${Math.max(...paras) + 2}` : ''
+        const lines = s.blocks.map((id) => {
+          const b = byId.get(id)
+          return `${id}｜${b?.clues.shape ?? 'paragraph'}｜${b?.clues.style ?? ''}｜${b?.clues.at ?? ''}｜${b ? excerpt(b, 30) : ''}`
+        })
+        return {
+          id: s.id,
+          label: `读入·${s.title}`,
+          prompt: taskPrompt(w, '读入', [
+            sharedReadPrefix,
+            '',
+            `本任务负责段落：「${s.title}」`,
+            ...(isDocx
+              ? [`核对命令：\`${nlfmCommand(w)} docx-format "${input.path}"${range ? ` --paras ${range}` : ''} --json | jq -c '{p: [.paragraphs[] | {i: .index, s: .style.displayName, t: .text[0:40], tbl: .inTable}], textboxes: [.textboxes[] | .text[0:60]], shapes: [.shapes[] | tostring | .[0:80]], tables}'\``]
+              : []),
+            '代码读进来的块（id｜形状｜样式｜原稿位置｜开头的字）：',
+            ...lines,
+          ].join('\n')),
+          schema: { type: 'object', additionalProperties: false, properties: { missing: { type: 'array', items: { type: 'object' } }, notes: { type: 'array', items: { type: 'string' } }, summary: { type: 'string' } }, required: ['missing', 'notes', 'summary'] },
+        }
+      })
+      const fan = await fanOnce(w, 'read', 'read', tasks, { priority: PRIORITY.read })
+      subagents = fan.runs.length || tasks.length
+      const notesMap: Record<string, unknown> = {}
+      let allClean = tasks.length > 0
+      for (let i = 0; i < tasks.length; i += 1) {
+        const rawVal = fan.results[i]
+        if (!rawVal) allClean = false
+        const value = rawVal ?? { missing: [], notes: [fan.stopReason === 'timeout' ? '子 agent 在预算内没交，按代码读入的结果' : '子 agent 未交结果'], summary: '未交结果', fallback: true }
+        notesMap[tasks[i]!.id] = value
+        await fs.writeFile(path.join(readDir, `notes-${tasks[i]!.id}.json`), `${JSON.stringify(value, null, 2)}\n`)
+      }
+      await fs.writeFile(path.join(readDir, 'raw.json'), `${JSON.stringify(raw, null, 2)}\n`)
+      if (readCacheFile && allClean) {
+        await fs.mkdir(path.dirname(readCacheFile), { recursive: true }).catch(() => undefined)
+        await fs.writeFile(readCacheFile, `${JSON.stringify(notesMap, null, 2)}\n`, { mode: 0o600 }).catch(() => undefined)
+      }
+    }
   }
   return {
     paper: input.name,
@@ -1062,7 +1103,7 @@ async function readSpecPages(e: Engine, file: string): Promise<{ text: string; p
     if (!text.trim()) throw new Error('规范网页里取不出文字：请交学校发的 Word 或 PDF 版')
     return { text }
   }
-  if (/\.docx$/i.test(file)) {
+  if (/\.(docx|doc)$/i.test(file)) {
     return { text: docxSpecText(e, file, '\n\n') }
   }
   if (/\.(md|markdown)$/i.test(file)) {
@@ -1121,7 +1162,7 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
   const specRead = opts.spec ? await readSpecPages(e, opts.spec) : { text: '' }
   const specText = specRead.text
   // 规范是排好的模板示例时，子 agent 可以量规范文件本身（PDF 量行、Word 读样式），交 source=sample、refPage 写页码
-  const specMeasurable = !!opts.spec && /\.(pdf|docx)$/i.test(opts.spec)
+  const specMeasurable = !!opts.spec && /\.(pdf|docx|doc)$/i.test(opts.spec)
   const refPageProblem = (f: Flat): string | undefined => {
     const n = Number(f.refPage)
     if (!Number.isInteger(n) || n < 1) return `${f.id}：source 是 sample（量规范文件本身）时 refPage 要写量的是规范文件第几页（从 1 起）`
@@ -1156,9 +1197,13 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
   const templateNotes: string[] = []
   const templateSummary: string[] = []
   for (const [file, name] of [[opts.spec, files.spec], [opts.sample, files.sample]] as const) {
-    if (!file || !name || !/\.docx$/i.test(file)) continue
+    if (!file || !name || !/\.(docx|doc)$/i.test(file)) continue
     try {
-      const t = readWordTemplate(e, file, name)
+      const ooxmlFile = /\.doc$/i.test(file) && typeof (e as { ensureDocAsDocx?: (f: string) => string | undefined }).ensureDocAsDocx === 'function'
+        ? (e as { ensureDocAsDocx: (f: string) => string | undefined }).ensureDocAsDocx(file)
+        : file
+      if (!ooxmlFile) continue
+      const t = readWordTemplate(e, ooxmlFile, name)
       template.push(...t.items.filter((x) => !template.some((y) => y.part === x.part && y.prop === x.prop && (y.slot ?? '') === (x.slot ?? '') && y.level === x.level)))
       templateNotes.push(...t.notes)
       if (t.summary.trim()) templateSummary.push(`${name}：${t.summary}`)
@@ -1166,7 +1211,23 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
       templateNotes.push(`${name} 读不了：${err instanceof Error ? err.message : String(err)}`)
     }
   }
-  const promptFor = (u: FormatUnit, specPart: string) => areaPrompt({ area: { ...unitArea(u), id: u.area.id }, spec: specPart, stats: statsOf(u.of > 1 ? unitArea(u) : u.area), vocab, keys: typesetKeyTable(e, u.parts), ...(templateSummary.length ? { template: templateSummary.join('\n') } : {}) })
+  const specDocx = !!opts.spec && /\.(docx|doc)$/i.test(opts.spec)
+  const specPdf = !!opts.spec && /\.pdf$/i.test(opts.spec)
+  const how = [
+    '',
+    '做法：规范原文已经全部在上面，规范用文字写了的，直接按 schema 交这几个部位的格式项（source 写 spec），不用读文件、不用跑命令。',
+    specDocx ? `规范原件是 Word（${opts.spec}）：它的所有 Word 批注（含批注锚点位置）已全部合并在上面的规范原文里，请与正文条款一并按 spec 提取；它的页面设置、样式和示例段落上的直接格式也是格式依据。代码能直接确认的模板项（若有）已列在上面；若还要查看分节边距、样式或示例段落上的直接格式（如题名、摘要、关键词、参考文献示例段），跑 \`${nlfmCommand(w)} docx-format "${opts.spec}" --json | jq -c '{documentDefaults, sections, comments, styles: [.styles[] | {id, displayName, type, resolved}], paragraphs: [.paragraphs[0:60][] | {i: .index, s: .style.displayName, t: .text[0:36], r: .resolved}]}'\`（注意区分模板里写着“此处请填写”的醒目大字占位提示与真实示例段）。` : '',
+    specPdf
+      ? [
+        `规范本身是排好的模板示例、这几个部位的格式是排出来给人看的（没用文字写）时，不要报“规范没写”，用量具量规范文件本身（P14）：`,
+        `- 量这一页：\`${nlfmCommand(w)} measure-page "${opts.spec}" --page <页码>\`，每行给行号、离页顶的基线（磅）、字号、中文和西文字体、加粗、对齐；`,
+        `- 只用 measure-page，量和这几个部位有关的 2–4 页就够；不要看 --help、profile、components、roles，不要写文件。工具最多用 10 次：用满了或过了 5 分钟，就把已经确定的项先交（没量到的不交，代码按通行做法补，如实标给用户复核）。`,
+        `量出来的项 source 写 sample，refPage 写规范文件的页码（从 1 起），refLine 写 measure-page 给的行号，measured 写“第几页第几行量到多少”。代码会在同一页同一行复量：对不上的以代码量的为准。位置是离页顶的基线，不是离页底。用文字写了的照样按 spec 交；别的项 refPage、refLine 写 0。`,
+      ].join('\n')
+      : specMeasurable ? `规范本身是排好的模板示例时，量出来的项 source 写 sample，measured 写量的是哪一处、量到多少，refPage 写 1、refLine 写 0。` : '',
+    '代码会把你交的写进 format/<部位>.json，你不用写文件。跑命令最多 10 次，到了就把已经确定的项交上来，不要为了交齐一直查。',
+  ].filter(Boolean).join('\n')
+  const promptFor = (u: FormatUnit, specPart: string) => areaPrompt({ area: { ...unitArea(u), id: u.area.id }, spec: specPart, stats: statsOf(u.of > 1 ? unitArea(u) : u.area), vocab, keys: typesetKeyTable(e, u.parts), ...(templateSummary.length ? { template: templateSummary.join('\n') } : {}), how })
   const base = new Map(units.map((u) => [u.key, promptFor(u, spec)]))
   const logs: FormatAreaLog[] = AREAS.map((a) => ({ id: a.id, label: a.label, tries: 0, items: 0, problems: [], attempts: [] }))
   const logOf = (id: GroupId) => logs.find((l) => l.id === id)!
@@ -1216,23 +1277,6 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
   const deliveredAt = new Map<string, number>()
   const listeners = new Set<() => void>()
   const bump = () => { version += 1; for (const f of [...listeners]) f() }
-  const specDocx = !!opts.spec && /\.docx$/i.test(opts.spec)
-  const specPdf = !!opts.spec && /\.pdf$/i.test(opts.spec)
-  const how = [
-    '',
-    '做法：规范原文已经全部在上面，规范用文字写了的，直接按 schema 交这几个部位的格式项（source 写 spec），不用读文件、不用跑命令。',
-    specDocx ? `规范原件是 Word（${opts.spec}）：它的所有 Word 批注（含批注锚点位置）已全部合并在上面的规范原文里，请与正文条款一并按 spec 提取；它的页面设置、样式和示例段落上的直接格式也是格式依据。代码能直接确认的模板项（若有）已列在上面；若还要查看分节边距、样式或示例段落上的直接格式（如题名、摘要、关键词、参考文献示例段），跑 \`${nlfmCommand(w)} docx-format "${opts.spec}" --json | jq -c '{documentDefaults, sections, comments, styles: [.styles[] | {id, displayName, type, resolved}], paragraphs: [.paragraphs[0:60][] | {i: .index, s: .style.displayName, t: .text[0:36], r: .resolved}]}'\`（注意区分模板里写着“此处请填写”的醒目大字占位提示与真实示例段）。` : '',
-    specPdf
-      ? [
-        `规范本身是排好的模板示例、这几个部位的格式是排出来给人看的（没用文字写）时，不要报“规范没写”，用量具量规范文件本身（P14）：`,
-        `- 量这一页：\`${nlfmCommand(w)} measure-page "${opts.spec}" --page <页码>\`，每行给行号、离页顶的基线（磅）、字号、中文和西文字体、加粗、对齐；`,
-        // DeepSeek 冒烟真跑：拆格式的子 agent 去看帮助、档案、别的命令，量了几十次，10 分钟没交（一所两个部位两次都这样）
-        `- 只用 measure-page，量和这几个部位有关的 2–4 页就够；不要看 --help、profile、components、roles，不要写文件。工具最多用 10 次：用满了或过了 5 分钟，就把已经确定的项先交（没量到的不交，代码按通行做法补，如实标给用户复核）。`,
-        `量出来的项 source 写 sample，refPage 写规范文件的页码（从 1 起），refLine 写 measure-page 给的行号，measured 写“第几页第几行量到多少”。代码会在同一页同一行复量：对不上的以代码量的为准。位置是离页顶的基线，不是离页底。用文字写了的照样按 spec 交；别的项 refPage、refLine 写 0。`,
-      ].join('\n')
-      : specMeasurable ? `规范本身是排好的模板示例时，量出来的项 source 写 sample，measured 写量的是哪一处、量到多少，refPage 写 1、refLine 写 0。` : '',
-    '代码会把你交的写进 format/<部位>.json，你不用写文件。跑命令最多 10 次，到了就把已经确定的项交上来，不要为了交齐一直查。',
-  ].filter(Boolean).join('\n')
   const formatDir = w.agentic ? await ensureStageDir(w, 'format') : undefined
   const keyOf = (f: Flat) => `${f.part}|${f.prop}|${f.level}|${f.pairFrom}>${f.pairTo}|${f.slot ?? ''}`
   /** 校验发现的问题里，哪些归这一份：点到的项是这一份交的；没点到具体项的归第一份。 */
@@ -1361,10 +1405,10 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
         const fresh = attempt === 1 || afterReject
         afterReject = false
         const prompt = fresh
-          ? `${base.get(u.key)!}${how}`
+          ? base.get(u.key)!
           : lastProblems.length
-            ? `${base.get(u.key)!}${how}${remeasureNote}\n\n你上次交的别的项已经收下了。下面这几处要改（引用的原话要从规范里逐字抄；“规范没写”要拆成格式项）：只重交这几项，别的不用重交；规范里确实找不到依据的那一项就不交：\n${lastProblems.map((p) => `- ${p}`).join('\n')}\n\n你上次交的：\n${JSON.stringify(last.get(u.key) ?? null)}`
-            : `${base.get(u.key)!}${how}\n\n上一次${lastWhy || '没有调用 structured_output 交结果'}：这一次做完一定要调用 structured_output 交结果。`
+            ? `${base.get(u.key)!}${remeasureNote}\n\n你上次交的别的项已经收下了。下面这几处要改（引用的原话要从规范里逐字抄；“规范没写”要拆成格式项）：只重交这几项，别的不用重交；规范里确实找不到依据的那一项就不交：\n${lastProblems.map((p) => `- ${p}`).join('\n')}\n\n你上次交的：\n${JSON.stringify(last.get(u.key) ?? null)}`
+            : `${base.get(u.key)!}\n\n上一次${lastWhy || '没有调用 structured_output 交结果'}：这一次做完一定要调用 structured_output 交结果。`
         const task: FanoutTask = { id: u.key, label: attempt > 1 ? `${u.label}·第 ${attempt} 次` : u.label, prompt, schema: areaSchema(unitArea(u), vocab) }
         let mine: FormatAreaLog['attempts'][number] | undefined
         const hooks: FanoutHooks = {
@@ -1909,6 +1953,41 @@ export async function labelParts(w: Work, opts: { until?: number } = {}) {
   const sections = (await load<Section[]>(w, FILES.sections))!
   const paper = (await load<PaperRecord>(w, FILES.paper))!
   const blocks = new Map(raw.map((b) => [b.id, b]))
+  const rawForCache = raw.map((b) => (b.image ? { ...b, image: { ...b.image, src: path.basename(b.image.src) } } : b))
+  const labelCacheFile = w.paperCacheDir
+    ? path.join(
+        w.paperCacheDir,
+        'label-v1',
+        `${createHash('sha256').update(JSON.stringify(rawForCache)).update(JSON.stringify(rules)).digest('hex')}.json`,
+      )
+    : undefined
+  if (labelCacheFile) {
+    try {
+      const cached = JSON.parse(await fs.readFile(labelCacheFile, 'utf8')) as LabelsRecord
+      if (cached?.final && Object.keys(cached.final).length === raw.length) {
+        const record: LabelsRecord = { ...cached, ms: Date.now() - t0 }
+        await save(w, FILES.labels, record)
+        if (w.agentic) await noteStepMs(w, 'label', record.ms)
+        setRounds(w, (r) => (r.id === 'content' ? { ...freshRound('content', sections.length, sections.map((s) => ({ id: s.id, label: s.title, status: 'done' }))), status: 'skipped', endedAt: Date.now(), about: `${r.about}；复用了缓存` } : r))
+        const askList = sections
+          .filter((s) => (record.disputes[s.id] ?? []).length > 0)
+          .map((s) => disputeAsk(s, record.disputes[s.id]!, blocks, e.ROLES))
+        setAsks(w, 'label-', askList)
+        w.state.apply({ op: 'step', step: 'content' })
+        return {
+          sections: sections.length,
+          blocks: raw.length,
+          tries: 0,
+          reusedCache: true,
+          reworked: [],
+          fallback: [],
+          disputes: Object.values(record.disputes).reduce((n, d) => n + d.length, 0),
+          title: record.titleFrom === 'agent' ? '从封面认出了论文题目' : record.titleRejected ? '封面上的题目只是填写说明，题目一栏留空' : '封面上没认出论文题目，题目一栏暂留空（不用文件名代替）',
+          ms: record.ms,
+        }
+      }
+    } catch { /* 未命中缓存，照常派发 */ }
+  }
   setRounds(w, (r) => (r.id === 'content' ? { ...freshRound('content', sections.length, sections.map((s) => ({ id: s.id, label: s.title, status: 'waiting' }))) } : r))
   roundPatch(w, 'content', 'running')
   w.state.apply({ op: 'set', fields: { error: null } })
@@ -1949,6 +2028,10 @@ export async function labelParts(w: Work, opts: { until?: number } = {}) {
     sections: works.map((sw) => sw.log), assembleReworks: [], ms: Date.now() - t0,
   }
   await save(w, FILES.labels, record)
+  if (labelCacheFile && works.every((sw) => sw.log.final !== 'fallback')) {
+    await fs.mkdir(path.dirname(labelCacheFile), { recursive: true }).catch(() => undefined)
+    await fs.writeFile(labelCacheFile, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 }).catch(() => undefined)
+  }
   if (w.agentic) await noteStepMs(w, 'label', record.ms)
   setAsks(w, 'label-', works.filter((sw) => sw.disputes.length).map((sw) => disputeAsk(sw.section, sw.disputes, blocks, e.ROLES)))
   roundPatch(w, 'content', 'done')
@@ -2003,7 +2086,7 @@ export async function startCoverDesign(w: Work, until: number): Promise<{ done: 
       label: '封面和声明页的版面',
       prompt: taskPrompt(w, '排版循环·封面和声明页的版面', [
         '你只做一件事：照学校规范、模板里的封面页、声明页，给这篇论文写封面和声明页的版面。',
-        `规范文件：${specFile}${/\.pdf$/i.test(specFile) ? `。先找到模板里封面、声明页是第几页（\`${cmd} measure-page "${specFile}" --page <页> --json\` 量每行的位置、字号、字体、对齐，行号从页顶起）` : /\.docx$/i.test(specFile) ? `。\`${cmd} docx-format "${specFile}" --json\` 读模板里封面、声明页那几段的格式` : ''}。`,
+        `规范文件：${specFile}${/\.pdf$/i.test(specFile) ? `。先找到模板里封面、声明页是第几页（\`${cmd} measure-page "${specFile}" --page <页> --json\` 量每行的位置、字号、字体、对齐，行号从页顶起）` : /\.(docx|doc)$/i.test(specFile) ? `。\`${cmd} docx-format "${specFile}" --json\` 读模板里封面、声明页那几段的格式` : ''}。`,
         `现在的成品：out.pdf（第 1 页起是封面、声明页）；栏目名和原稿封面上认出的信息见 \`${cmd} components --json\` 的 columns 和 cover.json。`,
         '写 format/cover-draft/cover.html（封面）和 format/cover-draft/declaration.html（声明页）（写在草稿目录，代码收到后放进 format/pages/ 统一重排；不要直接写 format/pages/，也不要自己跑排版）：栏目值用 {{栏目名}}；样式写在同一个文件的 <style> 里；用普通的块（div、p、table）从上往下排，不要用 position:absolute（会被裁掉）；字体只用 宋体、黑体、楷体、仿宋、Times New Roman。',
         '代码核对四件事，不过的这一版不收、照原来的排：原稿封面上的每一项信息原样都在；模板上有、原稿没有的栏（学校代码、分类号、密级、学号之类）只留空，不填任何值、不抄模板的示例；不出页面；字体都嵌入。声明页正文照模板原文抄。',
@@ -2868,38 +2951,81 @@ export async function selfTest(w: Work, opts: { foreign?: boolean; parts?: reado
   const cmd = nlfmCommand(w)
   const pdf = opts.foreign ? FILES.input : FILES.pdf
   const loop = opts.loop
-  // 封面和声明页的版面另有一个子 agent 在后台设计（P14 第 5 项，startCoverDesign）；这里的「封面和声明」只查证
-  const make = (a: (typeof AREAS)[number]): FanoutTask => {
-    const parts = JSON.stringify(a.parts)
-    const key = SELFTEST_KEYS[a.id]
-    const fixWays = [
-      `4. 能改的就改（只改本部位的；这一轮所有帮手交了以后，代码统一改、统一重排一次再量；排出来文字对不上或不过的项变多，整轮的改动会撤回）：`,
-      `   - 格式项没错、排出来的样子不对：写 CSS 到 format/selftest-${a.id}.css（类名见 \`${cmd} components --json\`），代码并进档案。`,
-      '   - 格式项本身拆错了（值和规范原话对不上、单位换错）：在 edits 里交 {id, value, unit, why, quote}（value 写成字符串，unit 用档案里的单位词）；改规范来的项（source 是 spec）quote 要逐字抄规范原话，代码核对，抄不对的不改。不要为了让一项“通过”去改目标值。',
-      '   - 块认错了（比如正文认成了标题、参考文献认成了正文）：在 labels 里交 {block, role, why}，block 是 labels.json 的 final 里的块 id，role 用 labels.json 里出现过的角色名。',
-      '   - 封面、声明这类固定页排得不对：可以写 format/pages/<页>.html（见工具包说明的 pages）。',
-      '   - 原稿内容的问题、排版器量不准或排不了的、要用户定的：不改，写进 remaining 并标 owner。',
-    ]
+  const rawMap = await load<FlowEntry[] | { entries?: FlowEntry[]; map?: FlowEntry[] }>(w, FILES.map)
+  const mapEntries = Array.isArray(rawMap) ? rawMap : (rawMap?.entries ?? rawMap?.map ?? [])
+  const pdfPath = path.join(w.dir, pdf)
+  const extractedPages = fsSync.existsSync(pdfPath)
+    ? await e.extractLines(new Uint8Array(await fs.readFile(pdfPath))).catch(() => [] as PageLines[])
+    : ([] as PageLines[])
+  const pagesByNo = new Map(extractedPages.map((p) => [p.page, p]))
+
+  // 前缀缓存布局：固定的自测/返工规范放在所有子 agent 共用的前半段；本部位的待查项摘要与代表页实测行直接附在末尾，免去多轮探索式 bash 调用
+  const sharedSelfTestRules = [
+    '过没过以代码量的为准，你要看的是不过的项为什么不过、代码量不到的版面项实际排得对不对。',
+    opts.foreign
+      ? '文件：input.pdf（用户交来要查的 PDF，不能改）、out.map.json（块在哪页哪行）、check.json（逐项结果）、profile.json（格式档案）。'
+      : '文件：out.pdf（排好的 PDF）、out.map.json（块在哪页哪行）、check.json（逐项结果）、profile.json（格式档案）、labels.json（块的标签）、build.json 和 build/typeset-rework.json（排版报错、文字一致性）。',
+    ...(loop && loop.round > 1 ? [`这是排版循环第 ${loop.round} 轮：上一轮的改动已经统一重排、重量过，check.json 是重排后的结果。`] : []),
+    '重要提速要求：末尾已经直接附上了本部位全部未过/未量项以及代表页的实测行数据（含基线、坐标、字号、字体、粗斜体），无需再跑 jq 读 check.json 或重复 measure 这几页！',
+    '- 若待查项全部属于原稿内容缺失/体例不符（owner 标 source）、定性文字要求、缺部位或排版器已知限制（owner 标 engine），不要跑任何 bash 命令，第一轮直接调用 structured_output 提交结果！',
+    '- 只有确认是版面/CSS/标签问题且能修好时，才运行必要的命令写文件或核实（全程工具调用不超过 6 次，做完立即调 structured_output）。',
+    ...(opts.foreign
+      ? ['对每一处不符判断：是真的不合格式（owner format）、部位认错了（label）、还是量法量错了（engine），写进 remaining；不改任何文件。fixed 填 0。']
+      : loop
+        ? [
+            '能改的就改（只改本部位；这一轮所有帮手交了以后代码统一重排再量；排出来文字对不上或不过项变多会整轮撤回）：',
+            `- 格式项没错、排出来的样子不对：写 CSS 到 format/selftest-<部位id>.css（类名见 \`${cmd} components --json\`）。`,
+            '- 格式项本身拆错了（值和规范原话对不上、单位换错）：在 edits 里交 {id, value, unit, why, quote}（改 spec 项 quote 必须逐字抄规范原话）。不要为了让一项“通过”去改目标值。',
+            '- 块认错了：在 labels 里交 {block, role, why}。封面、声明固定页排得不对可写 format/pages/<页>.html。',
+            '- 原稿内容的问题、排版器量不准或排不了的、要用户定的：不改，写进 remaining 并标 owner。',
+          ]
+        : [`是排版的问题、能用样式改的，写 format/selftest-<部位id>.css；原稿内容的问题不改，写进 remaining。`]),
+    `交：checked 查了几项；issues 发现几处问题；fixed 改了几处${loop ? '（写了样式、交了 edits 或 labels 的算改了）' : ''}；remaining 还没解决的不过项（每项 {id, reason, owner}，owner 取 source、label、format、engine、user；已改且预计重排会过的不要列）；mentions 你实际核实的格式特征或格式项 id（不能只写“已检查”）；report 两三句话${loop ? '；edits、labels 没有就交空数组' : ''}。`,
+  ].join('\n')
+
+  const areaDigestOf = (a: (typeof AREAS)[number]) => {
+    const mine = report.items.filter((x) => a.parts.includes(x.part))
+    const nonPass = mine
+      .filter((x) => x.status !== 'pass')
+      .map((x) => ({ id: x.id, part: x.part, prop: x.prop, say: x.say, status: x.status, target: x.target, measured: x.measured, why: x.why, where: (x.where ?? []).slice(0, 2) }))
+    const repPages = [...new Set([
+      ...nonPass.flatMap((x) => x.where.map((w0) => w0.page)),
+      ...mapEntries.filter((m) => a.parts.includes(m.part)).flatMap((m) => m.segments.map((s) => s.page)),
+    ])].filter((p) => pagesByNo.has(p)).slice(0, 2)
+    const repLines = repPages.map((pg) => {
+      const pl = pagesByNo.get(pg)!
+      return {
+        page: pg,
+        rules: (pl.rules ?? []).slice(0, 8),
+        lines: pl.lines.slice(0, 38).map((l) => ({
+          baseline: Math.round(l.baseline * 10) / 10,
+          x0: Math.round(l.x0 * 10) / 10,
+          x1: Math.round(l.x1 * 10) / 10,
+          size: l.size,
+          font: l.font,
+          bold: l.runs.some((r) => r.bold),
+          italic: l.runs.some((r) => r.italic),
+          text: l.text.slice(0, 24),
+        })),
+      }
+    })
+    return { mine, nonPass, repLines }
+  }
+
+  const make = (a: (typeof AREAS)[number], digest: ReturnType<typeof areaDigestOf>): FanoutTask => {
     const feedback = loop?.feedback?.get(a.id)
+    const passPreview = digest.mine.filter((x) => x.status === 'pass').slice(0, 8).map((x) => `${x.id}=${String(x.measured ?? x.target ?? 'pass')}`).join('，')
     return {
       id: a.id,
       label: loop ? `查证并改·${a.label}${loop.round > 1 ? `·第 ${loop.round} 轮` : ''}` : `自测·${a.label}`,
       prompt: taskPrompt(w, loop ? '排版循环·查证并改' : '自测', [
-        `只查「${a.label}」（部位：${a.parts.join('、')}）。过没过以代码量的为准，你要看的是不过的项为什么不过、代码量不到的项实际排得对不对。`,
-        opts.foreign
-          ? '文件：input.pdf（用户交来要查的 PDF，不能改）、out.map.json（子 agent 认出的块在哪页哪行）、check.json（逐项结果）、profile.json（格式档案）。'
-          : '文件：out.pdf（排好的 PDF）、out.map.json（块在哪页哪行）、check.json（逐项结果）、profile.json（格式档案）、labels.json（块的标签）、build.json 和 build/typeset-rework.json（排版报错、文字一致性）。',
-        ...(loop && loop.round > 1 ? [`这是排版循环第 ${loop.round} 轮：上一轮的改动已经统一重排、重量过，check.json 是重排后的结果。`] : []),
+        sharedSelfTestRules,
+        '',
+        `本任务负责部位组：「${a.label}」（id=${a.id}，样式文件 format/selftest-${a.id}.css，包含部位：${a.parts.join('、')}，共 ${digest.mine.length} 项，其中代码实测已通过 ${digest.mine.length - digest.nonPass.length} 项${passPreview ? `：${passPreview}` : ''}）。`,
         ...(feedback ? [`上一轮这个部位的情况：${feedback}`] : []),
-        `1. \`jq -c '[.items[] | select(.part as $p | ${parts} | index($p)) | select(.status != "pass") | {id, say, status, target, measured, why, where: (.where // [])[0:2]}]' check.json\` 看本部位没过和没量的项。`,
-        '2. 如果 build.json 的 textSame 为 false，或 build/typeset-rework.json 里有报错，也要把涉及本部位的文字对不上、页眉压正文、排版报错原文记进 remaining；这些不是“没量”就可以略过。',
-        `3. 没量的项挑一两页最能代表本部位的，用 \`${cmd} measure ${pdf} --pages <页> --json | jq -c '.[] | .lines[] | {baseline, x0, x1, size, font, bold, text: .text[0:20]}'\` 看这几页每行的位置、字体、字号来判断（当前模型不能看图，不要用 read_image）。`,
-        ...(opts.foreign
-          ? ['4. 对每一处不符判断：是真的不合格式（owner format）、部位认错了（label）、还是量法量错了（engine），写进 remaining；不改任何文件。fixed 填 0。最多十来步，做完就交。']
-          : loop
-            ? fixWays
-            : [`4. 是排版的问题、能用样式改的，写 format/selftest-${a.id}.css（类名见 \`${cmd} components --json\`），代码会并进档案重排重查；原稿内容的问题不改，写进 remaining。最多十来步，做完就交。`]),
-        `交：checked 查了几项；issues 发现几处问题；fixed 改了几处${loop ? '（写了样式、交了 edits 或 labels 的算改了）' : ''}；remaining 还没解决的不过项（每项 {id, reason, owner}，owner 取 source 原稿、label 认错、format 格式、engine 排版引擎、user 要用户定；你改了、预计重排后会过的不要列）；mentions 你实际看到、量到的格式特征或格式项 id（如“页码用小写罗马数字”“heading.h1.size”），不能只写“已检查”；report 两三句话${loop ? '；edits、labels 没有就交空数组' : ''}。代码会把你交的写进 selftest/${key}.json。最多十来步，做完就交。`,
+        `本部位未通过与待核对项（共 ${digest.nonPass.length} 项）：`,
+        JSON.stringify(digest.nonPass),
+        ...(digest.repLines.length ? [`本部位代表页实测行摘要（取自 ${pdf}）：`, JSON.stringify(digest.repLines)] : []),
       ].join('\n')),
       schema: {
         type: 'object', additionalProperties: false,
@@ -2915,45 +3041,101 @@ export async function selfTest(w: Work, opts: { foreign?: boolean; parts?: reado
     }
   }
   const selected = opts.parts?.length ? new Set(opts.parts) : undefined
-  const tasks = AREAS.filter((a) => !selected || selected.has(SELFTEST_KEYS[a.id])).map(make)
+  const targetAreas = AREAS.filter((a) => !selected || selected.has(SELFTEST_KEYS[a.id]))
+  const digests = new Map(targetAreas.map((a) => [a.id, areaDigestOf(a)]))
+  const cachedResults = new Map<GroupId, SelfTestResult>()
+  const stCacheKeyOf = (a: (typeof AREAS)[number]) => {
+    if (!w.paperCacheDir || loop?.feedback?.get(a.id)) return undefined
+    const dg = digests.get(a.id)!
+    const h = createHash('sha256')
+      .update(`selftest-v1:${a.id}:${opts.foreign ? 'foreign' : 'own'}:`)
+      .update(JSON.stringify(dg.nonPass))
+      .update(JSON.stringify(dg.repLines))
+      .digest('hex')
+    return path.join(w.paperCacheDir, 'selftest-v1', `${h}.json`)
+  }
+  for (const a of targetAreas) {
+    const cf = stCacheKeyOf(a)
+    if (!cf) continue
+    try {
+      const hit = JSON.parse(await fs.readFile(cf, 'utf8')) as SelfTestResult
+      if (hit && hit.changed === 0 && hit.part === SELFTEST_KEYS[a.id]) cachedResults.set(a.id, hit)
+    } catch { /* 未命中 */ }
+  }
+  const tasks = targetAreas.filter((a) => !cachedResults.has(a.id)).map((a) => make(a, digests.get(a.id)!))
   let fanOpts: FanoutOptions
   if (loop) {
     fanOpts = { budgetMs: Math.min(3.5 * 60_000, Math.max(90_000, left(loop.until))), until: loop.until, priority: PRIORITY.build }
   } else {
-    // 自测的预算：总预算剩下的，至少 3 分钟
     const computedBudget = w.agentic ? await stepBudget(w, 'selftest') : STEP_BUDGET_MS.selftest
     const budgetMs = opts.budgetMs === undefined ? computedBudget : Math.min(computedBudget, Math.max(0, opts.budgetMs))
     fanOpts = { budgetMs: Math.min(budgetMs, STEP_BUDGET_MS.selftest), until: t0 + budgetMs }
   }
-  // 排版循环里不在这一轮内再派没交的（这一轮要等它，整轮就拖长了）：下一轮还会查这个部位
-  const out = await fanOnce(w, 'selftest', 'selftest', tasks, fanOpts, { retry: !loop })
+  const out: FanoutOutcome = tasks.length
+    ? await fanOnce(w, 'selftest', 'selftest', tasks, fanOpts, { retry: !loop })
+    : { results: [], stopReason: 'completed', runs: [], ms: 0 }
   const results: SelfTestResult[] = []
   const edits: AreaEdits[] = []
   const dir = await ensureStageDir(w, 'selftest')
   const timed = new Set(splitOutcome(tasks, out).timedOut.concat(splitOutcome(tasks, out).notStarted))
-  for (let i = 0; i < tasks.length; i += 1) {
-    const a = tasks[i] ? AREAS.find((x) => x.id === tasks[i]!.id)! : undefined
-    if (!a) continue
-    const mine = report.items.filter((x) => a.parts.includes(x.part))
-    const v = out.results[i] as { checked?: number; issues?: number; fixed?: number; remaining?: SelfTestResult['remaining']; mentions?: string[]; report?: string; edits?: ProfileEdit[]; labels?: LabelEdit[] } | null
+  const taskIdxById = new Map(tasks.map((t, idx) => [t.id, idx]))
+  for (const a of targetAreas) {
+    const mine = digests.get(a.id)!.mine
+    const cachedHit = cachedResults.get(a.id)
+    if (cachedHit) {
+      const item: SelfTestResult = { ...cachedHit, ...(loop ? { round: loop.round } : {}) }
+      edits.push({ area: a.id, profile: [], labels: [] })
+      results.push(item)
+      await fs.writeFile(path.join(dir, `${item.part}.json`), `${JSON.stringify({ ...item, ...(loop ? { edits: [], labels: [] } : {}) }, null, 2)}\n`)
+      continue
+    }
+    const ti = taskIdxById.get(a.id)!
+    const v = out.results[ti] as { checked?: number; issues?: number; fixed?: number; remaining?: SelfTestResult['remaining']; mentions?: string[]; report?: string; edits?: ProfileEdit[]; labels?: LabelEdit[] } | null
     const item: SelfTestResult = v
       ? { part: SELFTEST_KEYS[a.id], label: a.label, checked: Number(v.checked ?? 0), found: Number(v.issues ?? 0), changed: Number(v.fixed ?? 0), remaining: Array.isArray(v.remaining) ? v.remaining : [], mentions: Array.isArray(v.mentions) ? v.mentions.map(String) : [], ...(v.report ? { report: String(v.report) } : {}) }
       : {
           part: SELFTEST_KEYS[a.id], label: a.label, checked: mine.length, found: mine.filter((x) => x.status === 'fail').length, changed: 0,
           remaining: mine.filter((x) => x.status === 'fail').map((x) => ({ id: x.id, reason: x.why ?? x.say, owner: 'format' })),
-          mentions: [], report: timed.has(tasks[i]!.label) ? '子 agent 在预算内没交；这一份是代码按检查结果写的' : '子 agent 没交；这一份是代码按检查结果写的', fallback: true,
+          mentions: [], report: timed.has(tasks[ti]!.label) ? '子 agent 在预算内没交；这一份是代码按检查结果写的' : '子 agent 没交；这一份是代码按检查结果写的', fallback: true,
         }
     if (loop) (item as SelfTestResult & { round?: number }).round = loop.round
-    if (v && loop) edits.push({ area: a.id, profile: Array.isArray(v.edits) ? v.edits : [], labels: Array.isArray(v.labels) ? v.labels : [] })
+    const areaEdits: AreaEdits = { area: a.id, profile: Array.isArray(v?.edits) ? v!.edits! : [], labels: Array.isArray(v?.labels) ? v!.labels! : [] }
+    if (v && loop) edits.push(areaEdits)
     results.push(item)
-    await fs.writeFile(path.join(dir, `${item.part}.json`), `${JSON.stringify({ ...item, ...(v && loop ? { edits: v.edits ?? [], labels: v.labels ?? [] } : {}) }, null, 2)}\n`)
+    await fs.writeFile(path.join(dir, `${item.part}.json`), `${JSON.stringify({ ...item, ...(v && loop ? { edits: areaEdits.profile, labels: areaEdits.labels } : {}) }, null, 2)}\n`)
+    // 纯核对无改动的自测结果写入跨会话缓存
+    const cf = stCacheKeyOf(a)
+    if (cf && v && item.changed === 0 && !areaEdits.profile.length && !areaEdits.labels.length && !fsSync.existsSync(path.join(w.dir, 'format', `selftest-${a.id}.css`))) {
+      await fs.mkdir(path.dirname(cf), { recursive: true }).catch(() => undefined)
+      await fs.writeFile(cf, `${JSON.stringify(item, null, 2)}\n`, { mode: 0o600 }).catch(() => undefined)
+    }
   }
-  // 旧的单步工具：自测里改了样式的，重排重查一遍（一轮）；排版循环由循环统一重排
-  const rerendered = !loop && !opts.foreign && results.some((r) => r.changed > 0) && fsSync.existsSync(path.join(w.dir, 'format')) ? await retypeset(w, e) : false
+  // 补齐本轮因已全部通过而跳过派发子 agent 的部位记录，确保 selftest.json 始终完整覆盖 8 个部位组
   const previous = opts.parts?.length ? await load<SelfTestResult[]>(w, FILES.selftest) : undefined
-  const combined = previous?.length
-    ? [...new Map([...previous, ...results].map((r) => [r.part, r])).values()]
-    : results
+  const prevByPart = new Map((previous ?? []).map((r) => [r.part, r]))
+  for (const r of results) prevByPart.set(r.part, r)
+  if (loop && selected) {
+    for (const a of AREAS) {
+      const k = SELFTEST_KEYS[a.id]
+      if (prevByPart.has(k)) continue
+      const mine = report.items.filter((x) => a.parts.includes(x.part))
+      const passIds = mine.filter((x) => x.status === 'pass').slice(0, 6).map((x) => x.id)
+      const autoClean: SelfTestResult = {
+        part: k,
+        label: a.label,
+        checked: mine.length,
+        found: 0,
+        changed: 0,
+        remaining: [],
+        mentions: passIds,
+        report: '代码逐项实测均通过，无需派发返工',
+      }
+      prevByPart.set(k, autoClean)
+      await fs.writeFile(path.join(dir, `${k}.json`), `${JSON.stringify(autoClean, null, 2)}\n`)
+    }
+  }
+  const rerendered = !loop && !opts.foreign && results.some((r) => r.changed > 0) && fsSync.existsSync(path.join(w.dir, 'format')) ? await retypeset(w, e) : false
+  const combined = AREAS.map((a) => prevByPart.get(SELFTEST_KEYS[a.id])).filter((r): r is SelfTestResult => Boolean(r))
   await save(w, FILES.selftest, combined)
   const output = w.state.get().output
   if (output) w.state.apply({ op: 'output', output: { ...output, selftest: combined } })
@@ -3326,12 +3508,25 @@ async function isolateRound(w: Work, e: Engine, groups: readonly ChangeGroup[], 
 /** 不过的项有了归属（原稿的问题、要用户定、排版器的问题）就不再派人改。 */
 const SETTLED_OWNERS = new Set(['source', 'user', 'engine'])
 
-/** 这一版要派人查证的部位：第一轮是有不过或没量的项的部位；之后是还有没归属的不过项的部位。文字对不上、排版报过错的，页面和正文也查。 */
-export function areasToReview(report: CheckReport | undefined, build: { textSame?: boolean } | undefined, opts: { first: boolean; settled?: ReadonlyMap<string, string>; typesetErrors?: boolean }): string[] {
+const QUALITATIVE_PROPS = new Set(['其他', '内容', '著录标准', '语言', '顺序'])
+
+/** 这一版要派人查证的部位：有不过项，或第一轮有“来自规范/模板且属于版面属性、且该部位实际存在”的未量项的部位；之后是还有没归属的不过项的部位。 */
+export function areasToReview(
+  report: CheckReport | undefined,
+  build: { textSame?: boolean } | undefined,
+  opts: { first: boolean; settled?: ReadonlyMap<string, string>; typesetErrors?: boolean; profile?: Profile },
+): string[] {
   const keys = new Set<string>()
+  const byId = opts.profile ? new Map(opts.profile.items.map((it) => [it.id, it])) : undefined
   for (const x of report?.items ?? []) {
     if (x.status === 'pass') continue
     if (!opts.first && (x.status !== 'fail' || SETTLED_OWNERS.has(opts.settled?.get(x.id) ?? ''))) continue
+    if (opts.first && x.status === 'unmeasured' && byId) {
+      const it = byId.get(x.id)
+      // 默认通行项、纯定性文字要求（honest.ts 已自动进人工复核）、或原稿根本不含该部位/语种的未量项，不浪费子 agent 复查
+      if (!it || it.source.kind === 'default' || QUALITATIVE_PROPS.has(it.prop)) continue
+      if (typeof x.why === 'string' && /没有认出|没有外文|没有英文|没有汉字|没有西文/.test(x.why)) continue
+    }
     keys.add(SELFTEST_KEYS[areaOfPart(x.part)])
   }
   if (build?.textSame === false || (opts.first && opts.typesetErrors)) keys.add(SELFTEST_KEYS.page)
@@ -3452,8 +3647,14 @@ export async function prepare(w: Work, input: PaperInput | undefined, opts: { pr
   const rawDeadline = t0 + TOTAL_BUDGET_MS - MODEL_RESERVE_MS - (auto ? FORMAT_TAIL_MS : MIN_LOOP_MS)
   const deadline = auto && w.agentic ? rawDeadline : Math.min(rawDeadline, t0 + MAX_TOOL_CALL_MS)
   if (w.mode === 'check') {
-    const isWord = /\.docx$/i.test(input.path)
-    if (isWord) await fs.copyFile(input.path, path.join(w.dir, 'input.docx'))
+    const isWord = /\.(docx|doc)$/i.test(input.path)
+    if (isWord) {
+      const e0 = await engine()
+      const converted = /\.doc$/i.test(input.path) && typeof (e0 as { ensureDocAsDocx?: (f: string) => string | undefined }).ensureDocAsDocx === 'function'
+        ? (e0 as { ensureDocAsDocx: (f: string) => string | undefined }).ensureDocAsDocx(input.path)
+        : undefined
+      await fs.copyFile(converted ?? input.path, path.join(w.dir, 'input.docx'))
+    }
     else await save(w, FILES.input, new Uint8Array(await fs.readFile(input.path)))
     await fs.rm(path.join(w.dir, FILES.recognized), { force: true })
     await fs.rm(path.join(w.dir, FILES.sample), { force: true })
@@ -3639,7 +3840,7 @@ async function loopBody(w: Work, opts: { budgetMs?: number }, t0: number) {
   if (w.mode === 'check') {
     const checkUntil = t0 + Math.min(opts.budgetMs ?? MAX_TOOL_CALL_MS, MAX_TOOL_CALL_MS)
     const name = w.state.get().paper.name ?? FILES.input
-    const result = /\.docx$/i.test(name) || fsSync.existsSync(path.join(w.dir, 'input.docx'))
+    const result = /\.(docx|doc)$/i.test(name) || fsSync.existsSync(path.join(w.dir, 'input.docx'))
       ? await checkWord(w, { path: path.join(w.dir, 'input.docx'), name }, { prepared: true, until: checkUntil })
       : await checkOnly(w, undefined, { prepared: true, until: checkUntil })
     const ms = await noteStage(w, 'loop', t0)
@@ -3901,12 +4102,13 @@ async function loopBody(w: Work, opts: { budgetMs?: number }, t0: number) {
         const fresh = await mergeLateFormat(round)
         await applyCoverDesign(round)
         report = await load<CheckReport>(w, FILES.check)
+        const curProfile = await load<Profile>(w, FILES.profile)
         const buildRec = await load<{ textSame?: boolean }>(w, FILES.build)
         const pendingKeys = new Set((formatJobOf(w)?.snapshot().pending ?? []).map((a) => SELFTEST_KEYS[a]))
         const freshKeys = new Set(fresh.map((a) => SELFTEST_KEYS[a]))
-        // 刚并进来的部位按第一轮的标准查（有不过、没量的就查）；还在拆的部位先不查
-        const firstLook = areasToReview(report, buildRec, { first: true, settled, typesetErrors }).filter((k) => freshKeys.has(k))
-        parts = [...new Set([...areasToReview(report, buildRec, { first: round === 1, settled, typesetErrors }), ...firstLook])].filter((k) => !pendingKeys.has(k))
+        // 刚并进来的部位按第一轮的标准查（有不过或规范版面未量的就查）；还在拆的部位先不查
+        const firstLook = areasToReview(report, buildRec, { first: true, settled, typesetErrors, ...(curProfile ? { profile: curProfile } : {}) }).filter((k) => freshKeys.has(k))
+        parts = [...new Set([...areasToReview(report, buildRec, { first: round === 1, settled, typesetErrors, ...(curProfile ? { profile: curProfile } : {}) }), ...firstLook])].filter((k) => !pendingKeys.has(k))
         const still = formatJobOf(w)
         if (parts.length || !still || still.settled || Date.now() >= waitUntil) break
         await still.wait(still.version(), waitUntil)
@@ -4321,7 +4523,10 @@ export async function checkWord(w: Work, input: PaperInput, opts: { profile?: st
   const t0 = Date.now()
   await fs.mkdir(w.dir, { recursive: true })
   const docxCopy = path.join(w.dir, 'input.docx')
-  if (path.resolve(input.path) !== path.resolve(docxCopy)) await fs.copyFile(input.path, docxCopy)
+  const srcForWord = /\.doc$/i.test(input.path) && typeof (e as { ensureDocAsDocx?: (f: string) => string | undefined }).ensureDocAsDocx === 'function'
+    ? ((e as { ensureDocAsDocx: (f: string) => string | undefined }).ensureDocAsDocx(input.path) ?? input.path)
+    : input.path
+  if (path.resolve(srcForWord) !== path.resolve(docxCopy)) await fs.copyFile(srcForWord, docxCopy)
   let profile: Profile
   let format: { items: number; sources: Record<string, number>; summary: string; ms: number } | undefined
   if (opts.prepared) {

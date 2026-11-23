@@ -128,7 +128,7 @@ export function docxSpecText(e: Engine, filePath: string, paragraphSep = '\n\n')
 /** 提取单份规范/模板文件的纯文本（用于同时上传“规范+模板”两份文件时合并给拆格式阶段）。 */
 export async function extractSpecFileText(e: Engine, filePath: string): Promise<string> {
   const ext = extOf(filePath)
-  if (ext === '.docx') return docxSpecText(e, filePath, '\n')
+  if (ext === '.docx' || ext === '.doc') return docxSpecText(e, filePath, '\n')
   if (ext === '.md' || ext === '.markdown') {
     return e.ingestFile(filePath, {}).blocks
       .map((b) => {

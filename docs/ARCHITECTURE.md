@@ -11,10 +11,10 @@
 ## 两个子包
 
 - **`engine/`**：独立的TypeScript排版测量库与命令行工具`nlfm`，零`dsh`依赖，可单独运行和测试：
-  - 读入Word（`docx`）与Markdown原稿，锁死原始文字并记录`missed`未读入对象，同时提供不跑宏的`docx-format`逐节解析OOXML样式继承链；
-  - 扫描本机字库目录并直接解析OpenType/TrueType/TTC二进制`name`、`head`与`OS/2`表，匹配8个标准字体槽位；
+  - 读入Word（`docx`与多容器老式`doc`）与Markdown原稿，锁死原始文字并记录`missed`未读入对象，同时提供不跑宏的`docx-format`逐节解析样式继承链与Word批注；
+  - 扫描本机字库目录并直接解析OpenType/TrueType/TTC二进制`name`、`head`与`OS/2`表，匹配8个标准字体槽位（自动剥离单字面CJK兜底字库中的康熙部首重复`cmap`映射，确保PDF复制零乱码）；
   - 维护统一文档模型（`Doc`）与结构化格式档案（`Profile`）；
-  - 通过10倍放大HTML/CSS（`1px = 0.1pt`）配合Headless Chrome渲染PDF并无损缩回标准A4，自动生成双语引导点目录、奇偶页眉、跨页续表三线表、居中编号公式与贴底脚注；
+  - 通过10倍放大HTML/CSS（`1px = 0.1pt`）配合Headless Chrome渲染PDF并无损缩回标准A4，自动生成双语引导点目录、奇偶页眉、跨页续表三线表、居中编号公式、贴底脚注以及外文参考文献期刊名/专著书名局部斜体；
   - 调用MuPDF（`mutool`）独立测量PDF每行物理基线、左右边界、字号、内嵌字体与线条粗细；
   - 对照格式档案逐项判定过与不过，并逐字核对PDF文字层与原稿100%一致；
   - 从同一份文档模型同源导出可编辑Word（`docx`）副本。
@@ -25,8 +25,8 @@
 
 - **`plugin/`**：运行在`dsh`中的宿主端、Agent端与网页端插件（兼容性见[`plugin/DSH-COMPAT.md`](../plugin/DSH-COMPAT.md)）：
   - 注册新会话页三模式入口、双槽SHA-256防呆交件区、会话顶栏操作、交付物下载按钮与右侧深绿裁切垫「排版」面板（支持单页、范文对照、双页并排与蓝色物理标尺量线）；
-  - 提供排版员Agent的三段式工具（`nlfm_prepare`、`nlfm_loop`、`nlfm_deliver`）与交互决策工具（`nlfm_decide`）；
-  - 通过固定工作流脚本与`SlotPool`并发池派发并行子Agent（默认不超过宿主上限8，遇到审核拦截自动二分缩小批次隔离定位）；
+  - 提供排版员Agent的规范检索确认工具（`nlfm_search_format`，未经用户确认硬门禁拦截开排）、三段式工具（`nlfm_prepare`、`nlfm_loop`、`nlfm_deliver`）与交互决策工具（`nlfm_decide`）；
+  - 通过固定工作流脚本、`SlotPool`并发池、KV前缀缓存对齐与跨会话SHA-256多级缓存（`format-cache`、`paper-cache`、`search-cache`）调度并行子Agent；
   - 实时推送SSE进度流、持久化`.nlfm/<session>/`会话状态，支持宿主重启冷恢复与中断后续跑；
   - 汇总三桶核对结果，把必须由人拍板的分歧事项交给用户。
 

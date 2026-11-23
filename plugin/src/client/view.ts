@@ -430,7 +430,7 @@ export function isWordCheckState(s: SessionState): boolean {
   if (s.output?.wordCheck) return true
   if (s.output?.report && s.output.pages === 0) return true
   const name = s.paper.name ?? s.intake?.paper.name ?? ''
-  return /\.docx$/i.test(name)
+  return /\.(docx|doc)$/i.test(name)
 }
 
 export function isStoppedMidway(s: SessionState, sessionRunning?: boolean): boolean {
@@ -520,6 +520,13 @@ export function headline(s: SessionState, opts: { sessionRunning?: boolean } = {
   const stopped = isStoppedMidway(s, opts.sessionRunning)
 
   if (s.step === 'intake') {
+    const waitingSearchConfirm = s.asks.some((a) => a.id === 'confirm-searched-spec' && !a.chosen)
+    if (waitingSearchConfirm && !running) {
+      return {
+        title: '已搜到格式规范，请先确认',
+        sub: '请核对下方搜到的规范名称、来源与核心格式要求；点「确认用这份规范排」或在对话里回复“确认”后马上开始。',
+      }
+    }
     if (s.intake) {
       return {
         title: '收到了，排版员马上开始',
@@ -527,8 +534,8 @@ export function headline(s: SessionState, opts: { sessionRunning?: boolean } = {
       }
     }
     return s.mode === 'check'
-      ? { title: '把要查的PDF或Word发过来', sub: '新建会话时，在“要查的论文”里放PDF或Word（docx），“格式要求”里放学校的规范/模板/范文或选内置学校；也可以作为附件发给排版员。你的文件不会被改动。' }
-      : { title: '把论文发过来', sub: '新建会话时，在“论文”里放Word或Markdown原稿，“格式要求”里放学校的规范/模板/范文或选内置学校；也可以作为附件发给排版员，说一句“排吧”。' }
+      ? { title: '把要查的PDF或Word发过来', sub: '新建会话时，在“要查的论文”里放PDF或Word（docx、doc），“格式要求”里放规范/模板/范文、选内置学校或让排版员搜规范；你的文件不会被改动。' }
+      : { title: '把论文发过来', sub: '新建会话时，在“论文”里放Word（docx、doc）或Markdown原稿，“格式要求”里放规范/模板/范文、选内置学校或让排版员搜规范给你确认。' }
   }
 
   if (stopped) {

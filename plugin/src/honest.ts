@@ -166,7 +166,10 @@ export function classify(input: HonestInput): Honest {
       add('同一位置的字体在规范里另有写法（未并进这一版成品），字重随范文实测一并请对照规范复核')
       continue
     }
-    if (it.prop === '其他') { add('规范写的是文字要求，排版器没有对应的设置，代码也量不了'); continue }
+    if (it.prop === '其他' && (!r || r.status === 'unmeasured' || (typesetKnown && used && !used.has(it.id)))) {
+      add('规范写的是文字要求，排版器没有对应的设置，代码也量不了')
+      continue
+    }
     if (typesetKnown && used && !used.has(it.id)) { add('排版器用不上这一项（排版器不认它写的位置），成品里没照它排'); continue }
     const rm = remeasured.get(it.id)
     if (from === 'template' && rm?.status === 'unverified') { add(`模板上量的数，代码没法在同一页同一行复核（${rm.why ?? '没写行号'}）`); continue }

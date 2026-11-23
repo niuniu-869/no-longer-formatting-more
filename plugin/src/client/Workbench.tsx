@@ -154,11 +154,12 @@ function AutoView(c: ViewContext) {
   const verifyDone = isVerifyRoundDone(state)
   // 只有真正不在运行且有了检查结果（进入 deliver 或全部轮次结束），才算排完；重排运行期间展示运行态与上一版预览
   const finished = state.output?.report !== undefined && !running && (state.step === 'deliver' || state.rounds.every((r) => r.status === 'done' || r.status === 'skipped'))
+  const hasSearchConfirmAsk = state.asks.some((a) => a.id === 'confirm-searched-spec')
   const runningCaption = verifyDone ? '上一版预览（正在重排）' : '初稿预览（正在复核）'
   return (
     <div className={css.column}>
       <Head c={c} />
-      {finished && <Asks asks={state.asks} c={c} />}
+      {(finished || (!running && hasSearchConfirmAsk)) && <Asks asks={state.asks} c={c} />}
       {finished && state.output?.honest && state.output.honest.review.length > 0 && <HonestReview list={state.output.honest.review} c={c} />}
       {finished && <AfterBuild c={c} />}
       {finished && <Notes state={state} />}

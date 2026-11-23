@@ -12,42 +12,45 @@ const schools = new Map([
 ])
 
 describe('论文位置', () => {
-  it('只帮我查收PDF和docx；交了.doc的说清楚要另存', () => {
+  it('只帮我查收PDF、docx和doc；别的格式说清楚', () => {
     expect(paperProblem('check', '论文.pdf')).toBe('')
     expect(paperProblem('check', '论文.PDF')).toBe('')
     expect(paperProblem('check', '论文.docx')).toBe('')
-    expect(paperProblem('check', '论文.doc')).toMatch(/另存为/)
+    expect(paperProblem('check', '论文.doc')).toBe('')
     expect(paperProblem('check', '论文.txt')).not.toBe('')
   })
-  it('排版收docx和Markdown；交了PDF的说清楚要原稿', () => {
+  it('排版收docx、doc和Markdown；交了PDF的说清楚要原稿', () => {
     for (const m of ['auto', 'step'] as const) {
       expect(paperProblem(m, 'a.docx')).toBe('')
+      expect(paperProblem(m, 'a.doc')).toBe('')
       expect(paperProblem(m, 'a.md')).toBe('')
       expect(paperProblem(m, 'a.pdf')).toMatch(/原稿/)
-      expect(paperProblem(m, 'a.doc')).toMatch(/docx/)
+      expect(paperProblem(m, 'a.xlsx')).toMatch(/docx/)
     }
   })
   it('放进去：类型不对不收、留着原来的；一次给几份只用第一份', () => {
     const d = addPaper('check', {}, [f('好.pdf')]).draft
     expect(d.paper?.name).toBe('好.pdf')
-    const bad = addPaper('check', d, [f('错.doc')])
+    const bad = addPaper('check', d, [f('错.png')])
     expect(bad.draft.paper?.name).toBe('好.pdf')
-    expect(bad.error).toMatch(/另存为/)
+    expect(bad.error).toMatch(/PDF或Word/)
     expect(addPaper('check', {}, [f('a.pdf', 100), f('b.pdf', 200)]).error).toMatch(/只收一份/)
   })
 })
 
-describe('格式要求位置（支持规范+模板+范文并存，不静默覆盖）', () => {
-  it('收docx、pdf、txt、md、html；别的说清楚', () => {
-    for (const n of ['规范.docx', '规范.pdf', 'spec.txt', 'spec.md', 'spec.html']) expect(formatProblem(n)).toBe('')
+describe('格式要求位置（支持规范+模板+范文并存，含.doc，不静默覆盖）', () => {
+  it('收docx、doc、pdf、txt、md、html；别的说清楚', () => {
+    for (const n of ['规范.docx', '老规范.doc', '规范.pdf', 'spec.txt', 'spec.md', 'spec.html']) expect(formatProblem(n)).toBe('')
     expect(formatProblem('a.png')).not.toBe('')
-    expect(formatProblem('a.doc')).toMatch(/docx/)
+    expect(formatProblem('a.xlsx')).toMatch(/docx/)
   })
-  it('猜是规范、模板还是范文', () => {
+  it('猜是规范、模板还是范文（含.doc）', () => {
     expect(guessFormatKind('demo-format-spec.txt')).toBe('spec')
     expect(guessFormatKind('附件10.学位论文格式规范.pdf')).toBe('spec')
     expect(guessFormatKind('师兄的论文.pdf')).toBe('sample')
     expect(guessFormatKind('研究生论文模板.docx')).toBe('template')
+    expect(guessFormatKind('老版论文模板.doc')).toBe('template')
+    expect(guessFormatKind('往届优秀范文.doc')).toBe('sample')
   })
   it('多份规范/模板/范文同时保留，各自可删，点“换”才替换对应位置', () => {
     let r = addFormat({ profile: 'demo-master' }, [f('1.编写规范.docx', 101)])
@@ -96,42 +99,48 @@ describe('格式要求位置（支持规范+模板+范文并存，不静默覆�
 })
 
 describe('什么时候能开始', () => {
-  it('论文交了且类型对，格式文件给了或者选了学校', () => {
+  it('论文交了且类型对，格式文件给了、选了学校或填了搜索词', () => {
     expect(missingFor('check', {})).toMatch(/还差要查的论文/)
     expect(missingFor('check', { paper: f('a.pdf') })).toMatch(/还差格式/)
     expect(missingFor('check', { paper: f('a.pdf'), profile: 'zju-graduate' })).toBe('')
     expect(missingFor('check', { paper: f('a.pdf', 10), spec: f('s.txt', 20) })).toBe('')
-    expect(missingFor('check', { paper: f('a.pdf', 10), template: f('t.docx', 20) })).toBe('')
+    expect(missingFor('check', { paper: f('a.pdf', 10), template: f('t.doc', 20) })).toBe('')
     expect(missingFor('check', { paper: f('a.pdf', 10), sample: f('s.pdf', 20) })).toBe('')
-    expect(missingFor('check', { paper: f('a.doc'), profile: 'x' })).toMatch(/类型不对/)
-    expect(missingFor('check', { paper: f('a.docx'), profile: 'x' })).toBe('')
-    expect(missingFor('auto', { paper: f('a.docx'), profile: 'x' })).toBe('')
+    expect(missingFor('check', { paper: f('a.png'), profile: 'x' })).toMatch(/类型不对/)
+    expect(missingFor('check', { paper: f('a.doc'), profile: 'x' })).toBe('')
+    expect(missingFor('auto', { paper: f('a.doc'), profile: 'x' })).toBe('')
+    expect(missingFor('auto', { paper: f('a.doc'), searchQuery: '示例理工大学硕士论文' })).toBe('')
+    expect(missingFor('auto', { paper: f('a.doc'), searchQuery: '单' })).toMatch(/至少写2个字/)
   })
 })
 
 describe('替用户发的话', () => {
-  it('说清哪个文件是干什么的、格式按什么', () => {
+  it('说清哪个文件是干什么的、格式按什么（含让排版员先搜索确认）', () => {
     expect(startText('check', { paper: f('off.pdf'), profile: 'demo-master', profileName: '示例大学硕士学位论文' })).toBe('开始检查。要查的论文是《off.pdf》，格式按内置的「示例大学硕士学位论文」。')
     expect(startText('check', { paper: f('off.pdf'), spec: f('规范.txt'), sample: f('good.pdf') })).toBe('开始检查。要查的论文是《off.pdf》，格式按学校规范《规范.txt》和范文《good.pdf》。')
-    expect(startText('auto', { paper: f('a.docx'), spec: f('规范.docx'), template: f('模板.docx'), sample: f('good.pdf') })).toContain('学校规范《规范.docx》、格式模板《模板.docx》和范文《good.pdf》')
+    expect(startText('auto', { paper: f('a.doc'), spec: f('规范.doc'), template: f('模板.docx'), sample: f('good.pdf') })).toContain('学校规范《规范.doc》、格式模板《模板.docx》和范文《good.pdf》')
     expect(startText('auto', { paper: f('a.docx'), sample: f('good.pdf') })).toContain('格式按范文《good.pdf》')
+    expect(startText('auto', { paper: f('a.doc'), searchQuery: '示例理工大学硕士学位论文' })).toContain('请先帮我搜索「示例理工大学硕士学位论文」的官方格式规范，列出规范来源和主要要求给我确认')
+    expect(formatPhrase({ searchQuery: '示例理工大学' })).toContain('先搜索「示例理工大学」官方规范给你确认')
     expect(formatPhrase({})).toBe('')
   })
 })
 
 describe('宿主收交件记录', () => {
-  it('形状、类型、学校都对才收；支持规范+模板+范文；交了格式文件就不记学校', () => {
+  it('形状、类型、学校或搜索词都对才收；支持.doc与规范+模板+范文', () => {
     const ok = parseIntake('check', { paper: file('off.pdf'), profile: 'zju-graduate' }, schools, 7)
     expect(ok).toEqual({ intake: { paper: file('off.pdf'), profile: 'zju-graduate', profileName: '浙江大学研究生学位论文', at: 7 } })
+    const docSearch = parseIntake('auto', { paper: file('legacy.doc'), searchQuery: ' 示例理工大学硕士学位论文 ' }, schools, 9)
+    expect(docSearch).toEqual({ intake: { paper: file('legacy.doc'), searchQuery: '示例理工大学硕士学位论文', at: 9 } })
     const allThree = parseIntake(
       'auto',
-      { paper: file('t.docx'), spec: file('s.docx', 'b'.repeat(64)), template: file('m.docx', 'd'.repeat(64)), sample: file('g.pdf', 'c'.repeat(64)), profile: 'demo-master' },
+      { paper: file('t.doc'), spec: file('s.doc', 'b'.repeat(64)), template: file('m.docx', 'd'.repeat(64)), sample: file('g.pdf', 'c'.repeat(64)), profile: 'demo-master' },
       schools,
       7,
     )
     expect('intake' in allThree && allThree.intake).toEqual({
-      paper: file('t.docx'),
-      spec: file('s.docx', 'b'.repeat(64)),
+      paper: file('t.doc'),
+      spec: file('s.doc', 'b'.repeat(64)),
       template: file('m.docx', 'd'.repeat(64)),
       sample: file('g.pdf', 'c'.repeat(64)),
       at: 7,
@@ -139,7 +148,7 @@ describe('宿主收交件记录', () => {
     expect(parseIntake('check', { paper: file('off.pdf'), profile: 'zju-undergraduate' }, schools, 7)).toMatchObject({ intake: { profile: 'zju-undergraduate', profileName: '浙江大学本科生毕业论文（设计）' } })
   })
   it('交错了或传了同一个文件都说清楚', () => {
-    expect(parseIntake('check', { paper: file('a.doc'), profile: 'demo-master' }, schools)).toMatchObject({ error: expect.stringMatching(/另存为/) })
+    expect(parseIntake('check', { paper: file('a.png'), profile: 'demo-master' }, schools)).toMatchObject({ error: expect.stringMatching(/PDF或Word/) })
     expect(parseIntake('check', { paper: file('a.pdf') }, schools)).toMatchObject({ error: expect.stringMatching(/格式要求没给/) })
     expect(parseIntake('check', { paper: file('a.pdf'), profile: 'generic-cn' }, schools)).toMatchObject({ error: expect.stringMatching(/没有叫generic-cn/) })
     expect(parseIntake('check', { paper: file('a.pdf'), sample: file('s.docx', 'e'.repeat(64)) }, schools)).toMatchObject({ error: expect.stringMatching(/范文要是PDF/) })

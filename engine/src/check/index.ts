@@ -46,6 +46,7 @@ import { extractLines, type PageLines, type Rule } from '../measure/index.ts'
 import type { FlowEntry } from '../measure/stats.ts'
 import type { PartKind } from '../model.ts'
 import { findItem, itemPt, itemSizePt, type Check, type FormatItem, type PartName, type Profile, type PropName, itemQueryKey, noteItemUse } from '../profile.ts'
+import { isRefContainerItalicItem } from '../render/ref-italic.ts'
 import { declKeysInText } from '../render/parts/declaration.ts'
 import { numberAlign, type NumberFormat, type PageGroup, type Presence, presentOn, resolveFurniture, sanitizeHeaderRule } from '../render/page/style.ts'
 import { resolveOrder } from '../render/parts/plan.ts'
@@ -736,10 +737,80 @@ class Measurer {
     return this.lab.pages.flatMap((p) => p.lines.filter((l) => l.part === part && (level === undefined || l.level === level)))
   }
 
+  /** 实测英文参考文献条目中期刊名/书名是否为局部斜体（有斜体片段且作者/题名保持正体）。 */
+  private checkRefContainerItalic(it: FormatItem): CheckResult {
+    const base: CheckResult = { id: it.id, part: it.part, prop: it.prop, say: it.say, status: 'unmeasured', target: '刊名/书名斜体，其余正体' }
+    const refLines = this.lines('参考文献').filter((l) => !l.title && !l.furniture)
+    if (!refLines.length) return { ...base, why: '这份 PDF 里没有认出“参考文献”' }
+
+    const groups: LLine[][] = []
+    if (this.hasMap && refLines.some((l) => l.block)) {
+      const byBlock = new Map<string, LLine[]>()
+      for (const l of refLines) {
+        const k = l.block ?? `${l.page}:${l.baseline}`
+        const arr = byBlock.get(k) ?? []
+        arr.push(l)
+        byBlock.set(k, arr)
+      }
+      groups.push(...byBlock.values())
+    } else {
+      let cur: LLine[] = []
+      for (const l of refLines) {
+        const startsNew =
+          !cur.length ||
+          /^\s*(?:[[［【(（]\d+[\]］】)）]|\d+[.．、)）])\s*/.test(l.text) ||
+          (cur[0] !== undefined && l.page === cur[0].page && l.x0 < cur[0].x0 - 2)
+        if (startsNew) {
+          if (cur.length) groups.push(cur)
+          cur = [l]
+        } else {
+          cur.push(l)
+        }
+      }
+      if (cur.length) groups.push(cur)
+    }
+
+    const enGroups = groups.filter((g) => {
+      const txt = g.map((l) => l.text).join(' ')
+      return !/[\u3400-\u9fff]/.test(txt) && /[A-Za-z]{4}/.test(txt)
+    })
+    if (!enGroups.length) return { ...base, why: '“参考文献”里没有英文文献条目' }
+
+    const samples: Sample[] = enGroups.map((g) => {
+      const latinRuns = g.flatMap((l) => l.line.runs).filter((r) => /[A-Za-z]{2}/.test(r.text))
+      const hasItalic = latinRuns.some((r) => Boolean(r.italic))
+      const hasUpright = latinRuns.some((r) => !r.italic)
+      const ok = hasItalic && hasUpright
+      const value = ok ? '刊名/书名斜体，其余正体' : hasItalic ? '整条全斜体' : '全正体无斜体'
+      return {
+        value,
+        dev: ok ? 0 : 1,
+        ok,
+        where: { page: g[0]!.page, y: g[0]!.baseline },
+      }
+    })
+    const bad = samples.filter((s) => !s.ok)
+    const worst = samples.reduce((a, b) => (b.dev > a.dev ? b : a))
+    return {
+      ...base,
+      status: bad.length ? 'fail' : 'pass',
+      measured: String(worst.value),
+      samples: samples.length,
+      ...(bad.length
+        ? {
+            failed: bad.length,
+            where: bad.slice(0, MAX_WHERE).map((s) => ({ page: s.where.page, y: r3(s.where.y) })),
+            why: `${samples.length} 处里有 ${bad.length} 处不符，偏差最大的一处在第 ${worst.where.page} 页`,
+          }
+        : {}),
+    }
+  }
+
   check(it: FormatItem): CheckResult {
     const base: CheckResult = { id: it.id, part: it.part, prop: it.prop, say: it.say, status: 'unmeasured' }
     // 引用标注的位置写“照原稿”（asis）：上标、平排都照原稿，不判对错（就算以后给它写了量法也不量）
     if (it.part === '引用标注' && it.prop === '位置' && it.value === 'asis') return { ...base, why: '引用标注的位置照原稿（上标的、平排的都照原稿排），不判对错' }
+    if (isRefContainerItalicItem(it)) return this.checkRefContainerItalic(it)
     // 量法：档案里写了的用档案的；没写的按部位和属性推（defaults.ts），推出来的结果标 checkFrom: default
     const resolved = resolveCheck(it, this.profile)
     const c0 = resolved.check

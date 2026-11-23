@@ -29,8 +29,8 @@ function work(name: string, mode: 'auto' | 'step' | 'check'): Work {
 }
 
 describe('第三版三段流程', () => {
-  it('排版员三个功能都只暴露准备、循环、交付和决定', () => {
-    for (const tools of Object.values(MODE_TOOLS)) expect(tools).toEqual([TOOL.prepare, TOOL.loop, TOOL.deliver, TOOL.decide])
+  it('排版员三个功能都只暴露检索规范、准备、循环、交付和决定', () => {
+    for (const tools of Object.values(MODE_TOOLS)) expect(tools).toEqual([TOOL.search, TOOL.prepare, TOOL.loop, TOOL.deliver, TOOL.decide])
   })
 
   it('循环停止条件覆盖无改动、全部归属、预算和继续', () => {
