@@ -33,6 +33,7 @@ import { ProgressBus, progressStream } from './progress.ts'
 import { initialState } from './rounds.ts'
 import { API_PREFIX, formatCheckSummaryLine, type HonestSummary, MODES, type Mode, type Output, PLUGIN, PROGRESS_SERVICE, type SelfTestResult, type SessionState, STATE_SERVICE, summarizeCheckCounts } from './shared.ts'
 import { StateStore } from './state.ts'
+import { UpdaterController } from './updater.ts'
 import { recordUserEdits, type UserEditInput } from './useredit.ts'
 import { RESULT_MARK } from './workflow.ts'
 
@@ -295,6 +296,24 @@ export function apply(ctx: Context, config: Config): void {
     for (const t of dirty.values()) clearTimeout(t)
   }, 'nlfm: state writer')
 
+  const profileCtx = (() => {
+    try {
+      return (ctx as unknown as { get?: (k: string) => { name?: string; path?: string; dir?: string } | undefined }).get?.('profileContext')
+    } catch {
+      return undefined
+    }
+  })()
+  const updater = new UpdaterController({
+    env: {
+      ...(profileCtx?.name ? { profileName: profileCtx.name } : {}),
+      ...(profileCtx?.path ?? profileCtx?.dir ? { profileDir: profileCtx.path ?? profileCtx.dir } : {}),
+    },
+  })
+  const hasAnyActiveSession = (): boolean => store.all().some((s) => Boolean(s.activeStage))
+  if (!process.env.VITEST && process.env.NLFM_AUTO_UPDATE !== '0') {
+    ctx.effect(() => updater.startAutoLoop(() => !hasAnyActiveSession()), 'nlfm: github auto-updater')
+  }
+
   // workflow/* 事件只带运行身份；先按运行 id 发布，启动它的工具 bind 到会话后才送到面板。
   let workflowEvents = 0
   const count = (): void => {
@@ -556,5 +575,37 @@ export function apply(ctx: Context, config: Config): void {
         return json({ ok: true, state: next, applied: recorded.applied })
       },
     }), 'nlfm: format-item route')
+    c.effect(() => conn.fetch.register({
+      path: `${API_PREFIX}/update`, methods: ['GET', 'POST'], requestBody: 'buffered',
+      fetch: async (req) => {
+        try {
+          if (req.method === 'GET') {
+            const forceCheck = new URL(req.url).searchParams.get('check') === '1'
+            return json({ ok: true, status: await updater.getStatus({ forceCheck }) })
+          }
+          const body = (await req.json().catch(() => ({}))) as {
+            action?: string
+            autoUpdate?: boolean
+            forceRebuild?: boolean
+          }
+          if (body.action === 'settings') {
+            if (typeof body.autoUpdate !== 'boolean') return json({ ok: false, error: '请提供布尔类型的 autoUpdate' }, 400)
+            const status = await updater.setAutoUpdate(body.autoUpdate, () => !hasAnyActiveSession())
+            return json({ ok: true, status })
+          }
+          if (body.action === 'apply') {
+            if (hasAnyActiveSession()) {
+              return json({ ok: false, error: '当前有会话正在执行排版或检查，请等本轮跑完再点一键更新' }, 409)
+            }
+            const res = await updater.apply({ ...(body.forceRebuild ? { forceRebuild: true } : {}) })
+            return json({ ok: true, updated: res.updated, status: res.status })
+          }
+          const status = await updater.check({ fetchRemote: true })
+          return json({ ok: true, status })
+        } catch (err) {
+          return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500)
+        }
+      },
+    }), 'nlfm: github update route')
   })
 }

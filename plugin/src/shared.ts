@@ -395,6 +395,36 @@ export type StatePatch =
   /** 整体换掉几个字段（error 为 null 是清掉）。 */
   | { op: 'set'; fields: StateFields }
 
+/** GitHub 自动更新与一键更新状态（宿主端与浏览器端共用）。 */
+export interface UpdateCommitItem {
+  sha: string
+  subject: string
+}
+
+export interface UpdateStatus {
+  supported: boolean
+  reason?: string
+  repoSlug?: string
+  branch?: string
+  currentSha?: string
+  currentShort?: string
+  bootShort?: string
+  remoteSha?: string
+  remoteShort?: string
+  behind: number
+  ahead: number
+  dirty: boolean
+  commits: UpdateCommitItem[]
+  autoUpdate: boolean
+  updating: boolean
+  phase?: string
+  lastCheckedAt?: number
+  lastUpdatedAt?: number
+  needsRestart: boolean
+  updatedProfiles?: string[]
+  error?: string
+}
+
 // ---------------------------------------------------------------- 进度流
 
 /** 推给浏览器的一条进度。`session` 是 dsh 的会话 id，面板按它订阅。 */

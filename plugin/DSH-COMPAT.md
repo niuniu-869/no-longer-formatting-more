@@ -12,7 +12,7 @@ pnpm --dir plugin pack
 dsh plugin --profile <你的profile> add "$PWD/plugin/dsh-plugin-no-longer-formatting-more-0.0.1.tgz"
 ```
 
-重新构建打包后，对同一路径再次执行`dsh plugin --profile <你的profile> add ...`即可覆盖更新插件内容。
+重新构建打包后，对同一路径再次执行`dsh plugin --profile <你的profile> add ...`即可覆盖更新插件内容；日常使用无需手敲上述命令，可直接在网页新会话页底部点「**一键更新**」（或开启默认的「**自动更新**」），也可在仓库根目录运行`./nlfm update`一键拉取GitHub最新提交并自动升级所有已安装本插件的profile。
 
 ## 插件包结构与运行时寻址
 

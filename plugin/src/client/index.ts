@@ -7,7 +7,7 @@
  * - 会话顶栏 `conversation.session.header.actions`：提示“换功能请新建会话”、窄屏一键打开「排版面板」、运行中拦截误按 Esc 并给出即时停止反馈。
  */
 import { createElement, useEffect, useRef, useState } from 'react'
-import { type Mode, modeOfPreset, type ProgressEvent, type SessionState } from '../shared.ts'
+import { type Mode, modeOfPreset, type ProgressEvent, type SessionState, type UpdateStatus } from '../shared.ts'
 import { receive } from '../state.ts'
 import { createModeDoors, HeroSeat, PANEL_KIND } from './HeroModes.tsx'
 import {
@@ -259,6 +259,9 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
     const [doneReady, setDoneReady] = useState(false)
     const [stepWaiting, setStepWaiting] = useState(false)
     const [stageActive, setStageActive] = useState(false)
+    const [updateBehind, setUpdateBehind] = useState(0)
+    const [updatingNow, setUpdatingNow] = useState(false)
+    const [updatedShort, setUpdatedShort] = useState('')
     const barRef = useRef<HTMLDivElement>(null)
     const escAskRef = useRef(false)
     escAskRef.current = escAsk
@@ -390,7 +393,43 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
       }
     }, [sessionId, mode, liveRunning])
 
+    useEffect(() => {
+      if (!sessionId || !mode || typeof fetch !== 'function') return undefined
+      let alive = true
+      fetch(api('update'))
+        .then((r) => r.json() as Promise<{ ok: boolean; status?: UpdateStatus }>)
+        .then((j) => {
+          if (!alive || !j.ok || !j.status?.supported) return
+          setUpdateBehind(j.status.dirty ? 0 : j.status.behind)
+        })
+        .catch(() => undefined)
+      return () => {
+        alive = false
+      }
+    }, [sessionId, mode])
+
     if (!sessionId || !mode) return null
+
+    const runQuickUpdate = async () => {
+      if (updatingNow || liveRunning) return
+      setUpdatingNow(true)
+      try {
+        const r = await fetch(api('update'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'apply' }),
+        })
+        const j = (await r.json()) as { ok: boolean; updated?: boolean; status?: UpdateStatus }
+        if (j.ok && j.status) {
+          setUpdateBehind(0)
+          if (j.updated && j.status.currentShort) setUpdatedShort(j.status.currentShort)
+        }
+      } catch {
+        // 交由新会话页更新栏展示详情
+      } finally {
+        setUpdatingNow(false)
+      }
+    }
 
     const confirmStop = async () => {
       setEscAsk(false)
@@ -453,6 +492,22 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
               },
               '换功能请新建会话',
             ),
+      (updateBehind > 0 || updatingNow || updatedShort) && !liveRunning
+        ? createElement(
+            'button',
+            {
+              type: 'button',
+              className: css.cardDlBtn,
+              'data-nlfm-header-update': '',
+              disabled: updatingNow,
+              onClick: () => {
+                if (updatedShort && typeof window !== 'undefined') window.location.reload()
+                else void runQuickUpdate()
+              },
+            },
+            updatingNow ? '正在更新插件…' : updatedShort ? `已更至${updatedShort}·刷新` : `新版本(+${updateBehind})·一键更新`,
+          )
+        : null,
       createElement(
         'button',
         {

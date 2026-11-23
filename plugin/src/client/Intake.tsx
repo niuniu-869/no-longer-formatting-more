@@ -12,6 +12,7 @@ import type { IntakeFile, Mode } from '../shared.ts'
 import css from './Hero.module.css'
 import type { FileUploadLike, SessionsLike } from './host.ts'
 import { api } from './pdf.ts'
+import { UpdateBar } from './UpdateBar.tsx'
 
 /** 交件区里的一个文件：浏览器拿着文件本身，界面用名字、大小和可选的内容哈希。 */
 export interface Picked {
@@ -577,5 +578,10 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
     }
   }
 
-  return <IntakeView mode={mode} draft={draft} profiles={profiles} {...(profilesError ? { profilesError } : {})} errors={errors} {...(busy ? { busy } : {})} error={error} on={on} />
+  return (
+    <>
+      <IntakeView mode={mode} draft={draft} profiles={profiles} {...(profilesError ? { profilesError } : {})} errors={errors} {...(busy ? { busy } : {})} error={error} on={on} />
+      <UpdateBar />
+    </>
+  )
 }

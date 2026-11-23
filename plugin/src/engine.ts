@@ -25,27 +25,42 @@ export {
 
 declare const __NLFM_ENGINE__: string | undefined
 
-/** 引擎入口文件的 URL。 */
-export function engineUrl(): string {
+let cacheBust = 0
+
+/** 引擎入口文件的本地绝对路径（不带查询串）。 */
+export function engineFilePath(): string {
   const configured = process.env.NLFM_ENGINE || (typeof __NLFM_ENGINE__ === 'string' ? __NLFM_ENGINE__ : '')
   const here = dirname(fileURLToPath(import.meta.url))
   const candidates = [
-    configured,
+    configured.startsWith('file:') ? fileURLToPath(configured) : configured,
     resolve(process.cwd(), 'engine/src/index.ts'),
     resolve(here, '../../engine/src/index.ts'),
     resolve(here, '../../../engine/src/index.ts'),
   ].filter(Boolean)
-  const p = candidates.find((x) => x.startsWith('file:') || existsSync(x)) ?? candidates[0] ?? resolve(process.cwd(), 'engine/src/index.ts')
-  return p.startsWith('file:') ? p : pathToFileURL(p).href
+  return candidates.find((x) => existsSync(x)) ?? candidates[0] ?? resolve(process.cwd(), 'engine/src/index.ts')
+}
+
+/** 引擎入口文件的 URL（热更新后附带时间戳查询串以刷新 Node ESM 缓存）。 */
+export function engineUrl(): string {
+  const configured = process.env.NLFM_ENGINE || (typeof __NLFM_ENGINE__ === 'string' ? __NLFM_ENGINE__ : '')
+  const baseHref = configured.startsWith('file:') ? configured : pathToFileURL(engineFilePath()).href
+  return cacheBust > 0 ? `${baseHref}${baseHref.includes('?') ? '&' : '?'}t=${cacheBust}` : baseHref
 }
 
 /** 引擎目录（engine/，含 bin/nlfm 和 TOOLKIT.md）：由引擎入口 engine/src/index.ts 往上两层。 */
 export function engineRoot(): string {
-  return dirname(dirname(fileURLToPath(engineUrl())))
+  return dirname(dirname(engineFilePath()))
 }
 
 let loading: Promise<Engine> | undefined
 let loadedSync: Engine | undefined
+
+/** GitHub 一键更新或自动更新完成后清空引擎模块缓存，下一次调用重新加载最新引擎代码。 */
+export function reloadEngine(): void {
+  loading = undefined
+  loadedSync = undefined
+  cacheBust = Date.now()
+}
 
 /** 加载引擎（同一进程只加载一次；失败不缓存，下次重试）。 */
 export function engine(): Promise<Engine> {
@@ -65,7 +80,7 @@ function engineSync(): Engine | undefined {
   if (loadedSync) return loadedSync
   try {
     const req = createRequire(import.meta.url)
-    loadedSync = req(fileURLToPath(engineUrl())) as Engine
+    loadedSync = req(engineFilePath()) as Engine
     return loadedSync
   } catch {
     return undefined

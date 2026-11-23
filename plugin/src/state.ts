@@ -100,6 +100,10 @@ export class StateStore {
     return this.states.get(session)
   }
 
+  all(): SessionState[] {
+    return [...this.states.values()]
+  }
+
   /** 改一次状态并发布补丁；会话没有状态时只接受 replace。返回改完的状态。 */
   apply(session: string, patch: StatePatch): SessionState | undefined {
     const current = this.states.get(session)

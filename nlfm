@@ -1,4 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+if [ "${1:-}" = "update" ]; then
+  shift
+  exec node "$ROOT/plugin/scripts/update-cli.mjs" "$@"
+fi
 exec node "$ROOT/engine/bin/nlfm" "$@"
