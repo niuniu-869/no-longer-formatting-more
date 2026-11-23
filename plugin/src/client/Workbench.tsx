@@ -12,13 +12,13 @@ import {
   type Ask, type CheckResult, type CoverField, type CoverState, type FormatItem, type HonestReviewItem, type LeftOutBlock, type MissedNote, MODE_LABELS, type Mode, type Output, type ReviewNote, type Round, type SessionState, type Slip,
 } from '../shared.ts'
 import { EDITABLE_PROPS, presetsForProp } from '../useredit.ts'
-import { dismissSubagentPopovers, syncPanelRootTopOffset, triggerHostNewSession } from './host.ts'
+import { dismissSubagentPopovers, syncPanelRootTopOffset, triggerHostNewSession, triggerHostOpenSettings } from './host.ts'
 import css from './Panel.module.css'
-import { downloadUrl, loadPdf } from './pdf.ts'
+import { checkModelPreflight, downloadUrl, loadPdf } from './pdf.ts'
 import {
   badDimKeys, checkTally, extractWordWhere, headline, honestClauseBadge, humanizeCheckWhy, humanizeHonestSay, humanizeHonestWhy, humanizePartName, humanizeReviewWhere,
   humanizeRoundAbout, humanizeSlipText, humanizeWordText, isStoppedMidway, isVerifyRoundDone, isWordCheckState, locateItem, numbersLine, pageDims, pageMarks,
-  partSize, pendingAsks, plainWords, resultIndex, sourceLegend, sourceTag, spread, STATUS_TEXT, STATUS_TONE, STEP_BAR, tightenCjkSpacing, whereText,
+  partSize, pendingAsks, plainWords, resultIndex, retryBannerOf, sourceLegend, sourceTag, spread, STATUS_TEXT, STATUS_TONE, STEP_BAR, tightenCjkSpacing, whereText,
 } from './view.ts'
 
 export const cx = (...names: (string | false | undefined | null)[]): string => names.filter(Boolean).join(' ')
@@ -151,6 +151,7 @@ function AutoView(c: ViewContext) {
   const { state, sessionRunning } = c
   const running = sessionRunning === true || !!state.activeStage
   const stopped = isStoppedMidway(state, sessionRunning)
+  const retry = !running ? retryBannerOf(state, sessionRunning !== undefined ? { sessionRunning } : {}) : undefined
   const verifyDone = isVerifyRoundDone(state)
   // 只有真正不在运行且有了检查结果（进入 deliver 或全部轮次结束），才算排完；重排运行期间展示运行态与上一版预览
   const finished = state.output?.report !== undefined && !running && (state.step === 'deliver' || state.rounds.every((r) => r.status === 'done' || r.status === 'skipped'))
@@ -164,7 +165,7 @@ function AutoView(c: ViewContext) {
       {finished && <AfterBuild c={c} />}
       {finished && <Notes state={state} />}
       {finished && state.output?.selftest && <Selftest results={state.output.selftest} />}
-      <RoundsWall rounds={state.rounds} mode={state.mode} step={state.step} hasIntake={!!state.intake} sessionRunning={sessionRunning} activeStage={state.activeStage} now={c.now} />
+      <RoundsWall rounds={state.rounds} mode={state.mode} step={state.step} hasIntake={!!state.intake} sessionRunning={sessionRunning} activeStage={state.activeStage} turnError={state.turnError} now={c.now} />
       {(finished || (running && state.output && state.output.pages > 0)) && state.output && (
         <PagePreview output={state.output} c={c} caption={finished ? '成品' : runningCaption} />
       )}
@@ -175,13 +176,13 @@ function AutoView(c: ViewContext) {
         </>
       )}
       {!finished && (
-        <p className={css.foot} data-nlfm-foot={stopped ? 'paused' : 'live'}>
-          {stopped
-            ? '当前已暂停；点击上方「继续往下走」即可接着排版。'
-            : state.step === 'intake' && !running && !state.intake
-              ? '把论文（Word或Markdown）作为附件发给排版员，说一句“排吧”。'
-              : state.step === 'intake' && sessionRunning === false && !!state.intake
-                ? '材料已收到；若左侧对话提示请求未成功，修复后重试即可继续排版。'
+        <p className={css.foot} data-nlfm-foot={retry && retry.kind !== 'paused' ? 'retry' : stopped ? 'paused' : 'live'}>
+          {retry && retry.kind !== 'paused'
+            ? '当前未跑通；点击上方「一键重试」即可直接继续，不用重传文件。'
+            : stopped
+              ? '当前已暂停；点击上方「继续往下走」即可接着排版。'
+              : state.step === 'intake' && !running && !state.intake
+                ? '把论文（Word或Markdown）作为附件发给排版员，说一句“排吧”。'
                 : '正在后台自动排版，你可以先忙别的，排好后这里就能直接下载PDF和Word。'}
         </p>
       )}
@@ -368,6 +369,7 @@ function Head({ c, children }: { c: ViewContext; children?: ReactNode }) {
   const check = state.mode === 'check'
   const running = sessionRunning === true || !!state.activeStage
   const stopped = isStoppedMidway(state, sessionRunning)
+  const retryBanner = !running ? retryBannerOf(state, sessionRunning !== undefined ? { sessionRunning } : {}) : undefined
   const [resuming, setResuming] = useState(false)
   const [manualTip, setManualTip] = useState('')
 
@@ -389,7 +391,7 @@ function Head({ c, children }: { c: ViewContext; children?: ReactNode }) {
   const verifyRoundDone = isVerifyRoundDone(state)
   // 一步步来停顿处的下一步快捷指令（严格区分第二站初稿确认与第三站最终交付）
   const stepPause = (() => {
-    if (state.mode !== 'step' || running || stopped || !c.actions.continueRun) return undefined
+    if (state.mode !== 'step' || running || stopped || Boolean(retryBanner) || !c.actions.continueRun) return undefined
     if (state.step === 'format' && state.profile.items.length > 0) {
       return { label: '确认格式，开始排第一遍', prompt: '格式看过了，请继续运行排版循环排第一遍。' }
     }
@@ -405,6 +407,13 @@ function Head({ c, children }: { c: ViewContext; children?: ReactNode }) {
   const triggerContinue = async (prompt: string) => {
     if (!c.actions.continueRun) return
     setResuming(true)
+    setManualTip('')
+    const pre = await checkModelPreflight(state.session)
+    if (!pre.ok) {
+      setResuming(false)
+      setManualTip(pre.error ?? '当前模型不可用，请先在「设置 → 模型」检查API密钥或登录状态后再试。')
+      return
+    }
     const ok = await c.actions.continueRun(prompt)
     if (!ok) {
       setResuming(false)
@@ -478,18 +487,40 @@ function Head({ c, children }: { c: ViewContext; children?: ReactNode }) {
           )}
         </div>
       ) : null}
-      {stopped && c.actions.continueRun && (
-        <div className={css.resumeBar} data-nlfm-stopped="">
+      {retryBanner && c.actions.continueRun && (
+        <div className={css.resumeBar} data-nlfm-stopped="" data-nlfm-retry-kind={retryBanner.kind}>
           <button
             type="button"
             className={cx(css.btn, css.primary)}
             disabled={resuming}
             data-nlfm-resume=""
-            onClick={() => void triggerContinue('请接着刚才停下的地方继续往下做。')}
+            data-nlfm-retry-btn={retryBanner.kind !== 'paused' ? '' : undefined}
+            onClick={() => void triggerContinue(retryBanner.prompt)}
           >
-            {resuming ? '已通知排版员继续…' : '继续往下走'}
+            {resuming
+              ? retryBanner.kind === 'paused' ? '已通知排版员继续…' : '正在重新发起…'
+              : retryBanner.buttonLabel}
           </button>
-          <span>直接点这里接着做，无需从历史消息分支</span>
+          {retryBanner.showOpenSettings && (
+            <button
+              type="button"
+              className={cx(css.btn, css.ghost)}
+              disabled={resuming}
+              data-nlfm-open-settings=""
+              onClick={() => {
+                if (!triggerHostOpenSettings(typeof document !== 'undefined' ? document : undefined, { preferModels: true })) {
+                  setManualTip('请点左下角「设置 → 模型」检查或填写API密钥。')
+                }
+              }}
+            >
+              打开模型设置
+            </button>
+          )}
+          <span>
+            {retryBanner.kind === 'paused'
+              ? '直接点这里接着做，无需从历史消息分支'
+              : '已上传的文件都留着，不用重建会话或重传'}
+          </span>
         </div>
       )}
       {stepPause && (
@@ -1159,6 +1190,7 @@ export function RoundsWall({
   hasIntake,
   sessionRunning,
   activeStage,
+  turnError,
   now,
 }: {
   rounds: readonly Round[]
@@ -1167,6 +1199,7 @@ export function RoundsWall({
   hasIntake?: boolean
   sessionRunning?: boolean
   activeStage?: SessionState['activeStage']
+  turnError?: SessionState['turnError']
   now?: number
 }) {
   const runningRounds = rounds.filter((r) => r.status === 'running')
@@ -1178,6 +1211,8 @@ export function RoundsWall({
   let wallTitle: string
   if (done) {
     wallTitle = mode === 'check' ? '格式拆解与逐项核对已完成' : (rounds.length > 2 ? '三轮都做完了' : rounds.length === 2 ? '两轮都做完了' : '量完了')
+  } else if (turnError && sessionRunning !== true && !activeStage) {
+    wallTitle = turnError.code === 'ABORTED' && stopped ? '已暂停（点上方「继续往下走」可接着排）' : '刚才未跑通（点上方「一键重试」即可继续）'
   } else if (stopped) {
     wallTitle = '已暂停（点上方「继续往下走」可接着排）'
   } else if (runningRounds.length > 1) {

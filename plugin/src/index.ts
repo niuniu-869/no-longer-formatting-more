@@ -28,10 +28,11 @@ import { contentDisposition, resolveSessionDownload } from './download.ts'
 import { type CheckReport, engine, engineUrl, type Profile, schoolProfiles } from './engine.ts'
 import type { Honest } from './honest.ts'
 import { parseIntake } from './intake.ts'
+import { preflightSessionModel } from './model-preflight.ts'
 import { markSearchedCandidateConfirmed, SEARCH_ASK_ID } from './search-format.ts'
 import { ProgressBus, progressStream } from './progress.ts'
 import { initialState } from './rounds.ts'
-import { API_PREFIX, formatCheckSummaryLine, type HonestSummary, MODES, type Mode, type Output, PLUGIN, PROGRESS_SERVICE, type SelfTestResult, type SessionState, STATE_SERVICE, summarizeCheckCounts } from './shared.ts'
+import { API_PREFIX, formatCheckSummaryLine, type HonestSummary, MODES, type Mode, modeOfPreset, type Output, PLUGIN, PROGRESS_SERVICE, type SelfTestResult, type SessionState, STATE_SERVICE, summarizeCheckCounts, type TurnFailure } from './shared.ts'
 import { StateStore } from './state.ts'
 import { UpdaterController } from './updater.ts'
 import { recordUserEdits, type UserEditInput } from './useredit.ts'
@@ -258,6 +259,84 @@ async function discoverSessionDir(ctx: Context, store: StateStore, session: stri
   return undefined
 }
 
+/** 从会话事件序列末尾提取最近一轮未跑通的原因；若其后已有新一轮开始或最近一轮正常完成，返回 undefined。 */
+export function extractLatestTurnFailure(events: readonly unknown[] | undefined): TurnFailure | undefined {
+  if (!events?.length) return undefined
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const e = events[i] as {
+      type?: string
+      time?: unknown
+      data?: {
+        reason?: {
+          kind?: string
+          reason?: { kind?: string }
+          error?: { message?: unknown; code?: unknown; status?: unknown }
+        }
+      }
+    }
+    if (!e?.type) continue
+    if (e.type === 'turn/start' || e.type === 'user/message') return undefined
+    if (e.type !== 'turn/end') continue
+    const r = e.data?.reason
+    const at = typeof e.time === 'number' ? e.time : Date.now()
+    if (!r?.kind || r.kind === 'completed' || r.kind === 'forked') return undefined
+    if (r.kind === 'error' && r.error) {
+      const message = typeof r.error.message === 'string' ? r.error.message : JSON.stringify(r.error.message ?? '')
+      return {
+        message,
+        ...(typeof r.error.code === 'string' ? { code: r.error.code } : {}),
+        ...(typeof r.error.status === 'number' ? { status: r.error.status } : {}),
+        at,
+      }
+    }
+    if (r.kind === 'aborted') {
+      if (r.reason?.kind === 'parent') return undefined
+      return { message: '本轮已停止', code: 'ABORTED', at }
+    }
+    if (r.kind === 'interrupted') return { message: '进程重启导致上一轮中断', code: 'INTERRUPTED', at }
+    if (r.kind === 'blocked') return { message: '本轮请求被拦截', code: 'BLOCKED', at }
+    if (r.kind === 'max-tokens') return { message: '已达到单轮输出上限', code: 'MAX_TOKENS', at }
+    return undefined
+  }
+  return undefined
+}
+
+function detectSessionMode(headerPreset: unknown, events: readonly unknown[] | undefined): Mode | undefined {
+  if (events?.length) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const e = events[i] as { type?: string; data?: { agentPreset?: unknown } }
+      if (e?.type === 'agent-preset/selected' && typeof e.data?.agentPreset === 'string') {
+        const hit = modeOfPreset(e.data.agentPreset)
+        if (hit) return hit
+      }
+    }
+  }
+  return typeof headerPreset === 'string' ? modeOfPreset(headerPreset) : undefined
+}
+
+async function readSessionEvents(ctx: Context, session: string): Promise<readonly unknown[] | undefined> {
+  const getSvc = (k: string): unknown => {
+    try {
+      return (ctx as unknown as { get?: (name: string) => unknown }).get?.(k)
+    } catch {
+      return undefined
+    }
+  }
+  try {
+    const svc = getSvc('sessions') as { get?: (id: string) => { snapshotEvents?: () => readonly unknown[] } | undefined } | undefined
+    const live = svc?.get?.(session)?.snapshotEvents?.()
+    if (live?.length) return live
+    const query = getSvc('sessionQuery') as { readSession?: (id: string) => Promise<{ events?: readonly unknown[] }> } | undefined
+    if (query?.readSession) {
+      const loaded = await query.readSession(session).catch(() => undefined)
+      if (loaded?.events?.length) return loaded.events
+    }
+  } catch {
+    // 宿主会话读取不可用时忽略
+  }
+  return undefined
+}
+
 export function parseFormatEditBody(raw: unknown): { ok: UserEditInput[] } | { error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { error: '请求格式不对' }
   const b = raw as { edits?: unknown; id?: unknown; part?: unknown; prop?: unknown; value?: unknown }
@@ -359,6 +438,38 @@ export function apply(ctx: Context, config: Config): void {
     })
   })
 
+  // 监听顶层会话的轮次开始与失败事件，让左侧输入框上方与右侧面板即时弹出「一键重试」
+  ctx.on('session/event' as never, ((
+    sessionObj: { id?: string; header?: { origin?: string; delegationDepth?: number; agentPreset?: string }; snapshotEvents?: () => readonly unknown[] },
+    event: { type?: string; time?: number; data?: unknown },
+  ) => {
+    const sessionId = sessionObj?.id
+    if (!sessionId || sessionObj?.header?.origin === 'subagent' || (sessionObj?.header?.delegationDepth ?? 0) > 0) return
+    if (event?.type === 'turn/start' || event?.type === 'user/message') {
+      if (store.get(sessionId)?.turnError) {
+        store.apply(sessionId, { op: 'set', fields: { turnError: null } })
+      }
+      return
+    }
+    if (event?.type !== 'turn/end') return
+    const tf = extractLatestTurnFailure([event])
+    if (!tf) {
+      if (store.get(sessionId)?.turnError) {
+        store.apply(sessionId, { op: 'set', fields: { turnError: null } })
+      }
+      return
+    }
+    let cur = store.get(sessionId)
+    if (!cur) {
+      const detected = detectSessionMode(sessionObj?.header?.agentPreset, sessionObj?.snapshotEvents?.())
+      if (!detected) return
+      cur = store.apply(sessionId, { op: 'replace', state: initialState(sessionId, detected) })
+    }
+    if (!cur) return
+    if (tf.code === 'ABORTED' && cur.step === 'deliver') return
+    store.apply(sessionId, { op: 'set', fields: { turnError: tf, activeStage: null } })
+  }) as never)
+
   ctx.inject(['connection'], (c) => {
     const conn = (c as unknown as { connection: Connection }).connection
     const json = (body: unknown, status = 200): Response =>
@@ -408,6 +519,17 @@ export function apply(ctx: Context, config: Config): void {
         const hydrated = await hydrateStateFromDir(dir, state)
         if (hydrated.changed && hydrated.state.output) {
           state = store.apply(session, { op: 'output', output: hydrated.state.output }) ?? hydrated.state
+        }
+        const events = await readSessionEvents(ctx, session)
+        if (events) {
+          const liveTurnErr = extractLatestTurnFailure(events)
+          if (liveTurnErr && !(liveTurnErr.code === 'ABORTED' && state.step === 'deliver')) {
+            if (!state.turnError || state.turnError.code !== liveTurnErr.code || state.turnError.message !== liveTurnErr.message) {
+              state = store.apply(session, { op: 'set', fields: { turnError: liveTurnErr } }) ?? state
+            }
+          } else if (!liveTurnErr && state.turnError) {
+            state = store.apply(session, { op: 'set', fields: { turnError: null } }) ?? state
+          }
         }
         return json({ ok: true, state })
       },
@@ -489,6 +611,32 @@ export function apply(ctx: Context, config: Config): void {
       },
     }), 'nlfm: profiles route')
     c.effect(() => conn.fetch.register({
+      path: `${API_PREFIX}/preflight`, methods: ['POST'], requestBody: 'buffered',
+      fetch: async (req) => {
+        const session = sessionOf(req) || undefined
+        const body = (await req.json().catch(() => ({}))) as {
+          adoptRoute?: { provider?: unknown; model?: unknown }
+        }
+        const adoptRoute =
+          body?.adoptRoute &&
+          typeof body.adoptRoute.provider === 'string' &&
+          body.adoptRoute.provider &&
+          typeof body.adoptRoute.model === 'string' &&
+          body.adoptRoute.model
+            ? { provider: body.adoptRoute.provider, model: body.adoptRoute.model }
+            : undefined
+        try {
+          const res = await preflightSessionModel(ctx, session, adoptRoute ? { adoptRoute } : {})
+          return json(res)
+        } catch (err) {
+          return json({
+            ok: false,
+            error: `模型连通性检测失败：${err instanceof Error ? err.message : String(err)}`,
+          })
+        }
+      },
+    }), 'nlfm: model preflight route')
+    c.effect(() => conn.fetch.register({
       path: `${API_PREFIX}/intake`, methods: ['POST'], requestBody: 'buffered',
       fetch: async (req) => {
         const session = sessionOf(req)
@@ -506,7 +654,7 @@ export function apply(ctx: Context, config: Config): void {
         const parsed = parseIntake(mode, await req.json().catch(() => ({})), profiles)
         if ('error' in parsed) return json({ ok: false, error: parsed.error }, 400)
         if (!current) store.apply(session, { op: 'replace', state: initialState(session, mode) })
-        const state = store.apply(session, { op: 'set', fields: { intake: parsed.intake, error: null } })
+        const state = store.apply(session, { op: 'set', fields: { intake: parsed.intake, error: null, turnError: null } })
         return json({ ok: true, state })
       },
     }), 'nlfm: intake route')

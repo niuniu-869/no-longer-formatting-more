@@ -50,13 +50,15 @@ export function applyPatch(state: SessionState, patch: StatePatch, rev: number):
       return { ...state, asks, rev }
     }
     case 'set': {
-      const { error, activeStage, ...rest } = patch.fields
-      const { error: _old, activeStage: _oldStage, ...base } = state
+      const { error, activeStage, turnError, ...rest } = patch.fields
+      const { error: _old, activeStage: _oldStage, turnError: _oldTurnErr, ...base } = state
       let next: SessionState = { ...base, ...rest, rev }
       const keepError = error === undefined ? state.error : error === null ? undefined : error
       const keepStage = activeStage === undefined ? state.activeStage : activeStage === null ? undefined : activeStage
+      const keepTurnError = turnError === undefined ? state.turnError : turnError === null ? undefined : turnError
       if (keepError !== undefined) next = { ...next, error: keepError }
       if (keepStage !== undefined) next = { ...next, activeStage: keepStage }
+      if (keepTurnError !== undefined) next = { ...next, turnError: keepTurnError }
       return next
     }
   }

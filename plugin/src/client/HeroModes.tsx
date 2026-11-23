@@ -5,10 +5,17 @@
  * 发出第一条消息后，宽屏上顺手打开右侧「排版」面板；窄屏上由会话顶栏的「排版面板」按钮一键打开。
  */
 import { useEffect, useRef, useState } from 'react'
-import { MODE_LABELS, MODES, type Mode, modeOfPreset, PRESET_IDS } from '../shared.ts'
+import { MODE_LABELS, MODES, type Mode, modeOfPreset, PRESET_IDS, type ProgressEvent, type SessionState } from '../shared.ts'
+import { receive } from '../state.ts'
 import css from './Hero.module.css'
-import type { AgentPresetsRemote, FileUploadLike, SessionSnapshotLike, SessionsLike, SidebarRight, UseSessions } from './host.ts'
+import {
+  type AgentPresetsRemote, type FileUploadLike, readDomTurnErrorText, type SessionSnapshotLike,
+  type SessionsLike, type SidebarRight, triggerHostOpenSettings, type UseSessions,
+} from './host.ts'
 import { IntakeDock } from './Intake.tsx'
+import { sayToSession } from './Panel.tsx'
+import { api, checkModelPreflight } from './pdf.ts'
+import { type RetryBanner, retryBannerOf } from './view.ts'
 
 /** 做什么。 */
 export const MODE_WHAT: Record<Mode, string> = {
@@ -70,7 +77,21 @@ export function createModeDoors(
       }
     }, [blank, session?.promptAttempted, current])
 
-    if (!blank || !sessionId) return null
+    if (!sessionId) return null
+
+    if (!blank) {
+      if (!current) return null
+      return (
+        <SessionRetryDock
+          key={`retry-${sessionId}`}
+          sessionId={sessionId}
+          mode={current}
+          promptAttempted={Boolean(session?.promptAttempted)}
+          useSessions={useSessions}
+          sessions={services.sessions}
+        />
+      )
+    }
 
     const pick = async (mode: Mode): Promise<void> => {
       const service = remote()
@@ -150,4 +171,177 @@ export function Doors({ current, busy, error, onPick }: { current: Mode | undefi
 export function HeroSeat({ sessionId }: { sessionId?: string }) {
   if (sessionId) return null
   return <span className={css.seat}>先选工作区，再选这次怎么做</span>
+}
+
+/** 对话输入框正上方的失败/中断重试横幅（无状态，方便单测）。 */
+export function RetryDockView({
+  banner,
+  busy,
+  manualTip,
+  onRetry,
+  onOpenSettings,
+}: {
+  banner: RetryBanner
+  busy?: boolean
+  manualTip?: string
+  onRetry: () => void
+  onOpenSettings?: () => void
+}) {
+  const isErrorTone = banner.kind === 'auth' || banner.kind === 'quota' || banner.kind === 'error'
+  return (
+    <div className={css.dock}>
+      <section
+        className={[css.retryDock, isErrorTone ? css.retryError : css.retryPaused].join(' ')}
+        role="region"
+        aria-label="重试当前步骤"
+        data-nlfm-retry-dock={banner.kind}
+      >
+        <div className={css.retryBody}>
+          <b className={css.retryTitle}>{banner.title}</b>
+          <p className={css.retrySub}>{banner.detail}</p>
+          {manualTip && <p className={css.retryManual}>{manualTip}</p>}
+        </div>
+        <div className={css.retryActs}>
+          {banner.showOpenSettings && onOpenSettings && (
+            <button
+              type="button"
+              className={css.retryGhost}
+              data-nlfm-open-settings=""
+              disabled={busy}
+              onClick={onOpenSettings}
+            >
+              打开模型设置
+            </button>
+          )}
+          <button
+            type="button"
+            className={css.retryBtn}
+            data-nlfm-retry-btn=""
+            disabled={busy}
+            onClick={onRetry}
+          >
+            {busy ? '正在重试…' : banner.buttonLabel}
+          </button>
+        </div>
+      </section>
+    </div>
+  )
+}
+
+function SessionRetryDock({
+  sessionId,
+  mode,
+  promptAttempted,
+  useSessions,
+  sessions,
+}: {
+  sessionId: string
+  mode: Mode
+  promptAttempted: boolean
+  useSessions?: UseSessions
+  sessions: () => SessionsLike | undefined
+}) {
+  const running = useSessions ? useSessions((s) => s.byId[sessionId]?.running === true) : false
+  const [state, setState] = useState<SessionState>()
+  const [domErr, setDomErr] = useState('')
+  const [retrying, setRetrying] = useState(false)
+  const [manualTip, setManualTip] = useState('')
+
+  useEffect(() => {
+    if (running) {
+      setRetrying(false)
+      setManualTip('')
+      setDomErr('')
+    }
+  }, [running])
+
+  useEffect(() => {
+    let alive = true
+    if (typeof fetch === 'function') {
+      fetch(api(`state?session=${encodeURIComponent(sessionId)}&mode=${mode}`))
+        .then(async (r) => {
+          const j = (await r.json()) as { ok: boolean; state?: SessionState }
+          if (alive && j.ok && j.state) {
+            setState((cur) => (cur && cur.session === j.state!.session && cur.rev > j.state!.rev ? cur : j.state))
+          }
+        })
+        .catch(() => undefined)
+    }
+    if (!running && typeof document !== 'undefined') {
+      const scan = () => {
+        if (!alive) return
+        setDomErr(readDomTurnErrorText(document))
+      }
+      scan()
+      const timer = setTimeout(scan, 150)
+      return () => {
+        alive = false
+        clearTimeout(timer)
+      }
+    }
+    return () => {
+      alive = false
+    }
+  }, [sessionId, mode, running])
+
+  useEffect(() => {
+    if (typeof EventSource !== 'function') return undefined
+    let source: EventSource | undefined
+    try {
+      source = new EventSource(api(`events?session=${encodeURIComponent(sessionId)}`))
+      source.onmessage = (m: MessageEvent<string>) => {
+        try {
+          const e = JSON.parse(m.data) as ProgressEvent
+          if (e.kind === 'state') {
+            setState((cur) => receive(cur, e))
+          }
+        } catch {
+          // 忽略坏帧
+        }
+      }
+    } catch {
+      // 测试环境无 EventSource 时忽略
+    }
+    return () => {
+      source?.close()
+    }
+  }, [sessionId])
+
+  if (running) return null
+  const banner = retryBannerOf(state, {
+    sessionRunning: false,
+    promptAttempted,
+    ...(domErr ? { domTurnErrorText: domErr } : {}),
+  })
+  if (!banner) return null
+
+  const handleRetry = async () => {
+    setRetrying(true)
+    setManualTip('')
+    const pre = await checkModelPreflight(sessionId)
+    if (!pre.ok) {
+      setRetrying(false)
+      setManualTip(pre.error ?? '当前模型仍不可用，请先点「打开模型设置」检查API密钥或登录状态后再重试。')
+      return
+    }
+    const ok = await sayToSession(sessions(), sessionId, banner.prompt)
+    if (!ok) {
+      setRetrying(false)
+      setManualTip('请在下方输入框发一句“继续”，排版员就会直接接着跑。')
+    }
+  }
+
+  return (
+    <RetryDockView
+      banner={banner}
+      busy={retrying}
+      {...(manualTip ? { manualTip } : {})}
+      onRetry={() => void handleRetry()}
+      onOpenSettings={() => {
+        if (!triggerHostOpenSettings(typeof document !== 'undefined' ? document : undefined, { preferModels: true })) {
+          setManualTip('请点左下角「设置 → 模型」检查或填写API密钥。')
+        }
+      }}
+    />
+  )
 }

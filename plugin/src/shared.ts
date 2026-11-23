@@ -308,6 +308,14 @@ export interface ActiveStage {
   startedAt: number
 }
 
+/** 最近一轮请求未跑通（如API密钥无效、额度不足、请求中断），由宿主实时同步并在新一轮开始时清零。 */
+export interface TurnFailure {
+  message: string
+  code?: string
+  status?: number
+  at: number
+}
+
 export interface SessionState {
   /** dsh 会话 id。 */
   session: string
@@ -339,12 +347,15 @@ export interface SessionState {
   delivered?: string[]
   /** 一步步来第一遍排完停下等用户审阅时为 true，继续或完成后为 false（G-13）。 */
   loopPaused?: boolean
+  /** 最近一轮对话请求失败或中断摘要（新一轮开始或正常完成时自动清除）。 */
+  turnError?: TurnFailure
 }
 
 /** 'set' 补丁能整体换掉的字段。 */
 export type StateFields = Partial<Pick<SessionState, 'step' | 'paper' | 'profile' | 'rounds' | 'asks' | 'intake' | 'cover' | 'timeouts' | 'startedAt' | 'delivered' | 'loopPaused'>> & {
   error?: string | null
   activeStage?: ActiveStage | null
+  turnError?: TurnFailure | null
 }
 
 /** 只帮我查统一统计口径（C-05）：保证 specPass + stdPass === passTotal 且 specPass + stdPass + fail + unmeasured === total。 */
@@ -394,6 +405,18 @@ export type StatePatch =
   | { op: 'ask'; ask: Ask }
   /** 整体换掉几个字段（error 为 null 是清掉）。 */
   | { op: 'set'; fields: StateFields }
+
+/** 开排前模型连通性与路由预检结果（宿主端与浏览器端共用）。 */
+export interface ModelPreflightResult {
+  ok: boolean
+  provider?: string
+  model?: string
+  switchedFrom?: string
+  code?: string
+  status?: number
+  error?: string
+  alternativeRoute?: { provider: string; model: string; label: string }
+}
 
 /** GitHub 自动更新与一键更新状态（宿主端与浏览器端共用）。 */
 export interface UpdateCommitItem {

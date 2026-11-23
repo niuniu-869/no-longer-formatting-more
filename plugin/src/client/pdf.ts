@@ -1,5 +1,6 @@
-/** 成品 PDF：pdf.js 按需加载，同一个地址只下载、解析一次；附带安全下载链接拼装。 */
+/** 成品 PDF：pdf.js 按需加载，同一个地址只下载、解析一次；附带安全下载链接拼装与开排前模型预检请求。 */
 import type { PDFDocumentProxy } from 'pdfjs-dist'
+import type { ModelPreflightResult } from '../shared.ts'
 import { pdfjs } from './chunks.ts'
 
 /** 相对 document.baseURI 解析，挂在子路径下也能用；SSR 测试环境无 document 时返回相对路径。 */
@@ -31,4 +32,26 @@ export function loadPdf(url: string): Promise<PDFDocumentProxy> {
     docs.set(url, doc)
   }
   return doc
+}
+
+/** 开排或重试前向宿主实测当前模型连通性；404（旧单测桩未挂该路由）默认放行，真实失败返回 `{ ok: false, error }` 供插件层当场拦截。 */
+export async function checkModelPreflight(
+  sessionId: string | undefined,
+  opts: { adoptRoute?: { provider: string; model: string } } = {},
+): Promise<ModelPreflightResult> {
+  if (typeof fetch !== 'function') return { ok: true }
+  try {
+    const q = sessionId ? `?session=${encodeURIComponent(sessionId)}` : ''
+    const r = await fetch(api(`preflight${q}`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts),
+    })
+    if (r.status === 404) return { ok: true }
+    const json = (await r.json()) as ModelPreflightResult
+    if (typeof json?.ok === 'boolean') return json
+    return { ok: false, error: `模型检测返回异常（HTTP ${r.status}）` }
+  } catch (err) {
+    return { ok: false, error: `无法检测模型连通性：${err instanceof Error ? err.message : String(err)}` }
+  }
 }

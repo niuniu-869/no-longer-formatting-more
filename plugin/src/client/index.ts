@@ -15,9 +15,10 @@ import {
   type FileUploadLike, hasOpenBlockingOverlay, notifyPanelVisibility, type SessionsLike, type SidebarRight,
   triggerHostNewSession, type UseSessions,
 } from './host.ts'
-import { createPanel } from './Panel.tsx'
+import { createPanel, sayToSession } from './Panel.tsx'
 import css from './Panel.module.css'
-import { api, downloadIndexUrl, downloadUrl } from './pdf.ts'
+import { api, checkModelPreflight, downloadIndexUrl, downloadUrl } from './pdf.ts'
+import { retryBannerOf } from './view.ts'
 
 export const inject = ['slots', 'sidebarRightTabs', 'sidebarRight', 'remote', 'remote.agentPresets']
 
@@ -259,6 +260,8 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
     const [doneReady, setDoneReady] = useState(false)
     const [stepWaiting, setStepWaiting] = useState(false)
     const [stageActive, setStageActive] = useState(false)
+    const [retryPrompt, setRetryPrompt] = useState('')
+    const [retryingNow, setRetryingNow] = useState(false)
     const [updateBehind, setUpdateBehind] = useState(0)
     const [updatingNow, setUpdatingNow] = useState(false)
     const [updatedShort, setUpdatedShort] = useState('')
@@ -285,12 +288,16 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
         setDoneReady(false)
         setStepWaiting(false)
         setStageActive(false)
+        setRetryPrompt('')
+        setRetryingNow(false)
         return undefined
       }
       if (running) {
         setDoneReady(false)
         setStepWaiting(false)
         setStageActive(false)
+        setRetryPrompt('')
+        setRetryingNow(false)
         return undefined
       }
       let alive = true
@@ -301,6 +308,8 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
         setDoneReady(isDeliveredState(s, false))
         setStepWaiting(isStepPauseState(s, false))
         setStageActive(Boolean(s.activeStage))
+        const rb = retryBannerOf(s, { sessionRunning: false })
+        setRetryPrompt(rb && rb.kind !== 'paused' ? rb.prompt : '')
       }
       if (typeof document !== 'undefined' && document.querySelector('[data-nlfm-card-download]')) {
         setDoneReady(true)
@@ -492,6 +501,36 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
               },
               '换功能请新建会话',
             ),
+      retryPrompt && !liveRunning
+        ? createElement(
+            'button',
+            {
+              type: 'button',
+              className: css.cardDlBtn,
+              'data-nlfm-header-retry': '',
+              disabled: retryingNow,
+              onClick: () => {
+                setRetryingNow(true)
+                void checkModelPreflight(sessionId).then(async (pre) => {
+                  if (!pre.ok) {
+                    setRetryingNow(false)
+                    try {
+                      const sb = sidebar()
+                      sb?.openTab(PANEL_KIND)
+                      if (sb?.isExpanded && !sb.isExpanded()) sb.toggleExpanded?.()
+                    } catch {
+                      // 忽略
+                    }
+                    return
+                  }
+                  const ok = await sayToSession(sessions(), sessionId, retryPrompt)
+                  if (!ok) setRetryingNow(false)
+                })
+              },
+            },
+            retryingNow ? '正在重试…' : '一键重试',
+          )
+        : null,
       (updateBehind > 0 || updatingNow || updatedShort) && !liveRunning
         ? createElement(
             'button',

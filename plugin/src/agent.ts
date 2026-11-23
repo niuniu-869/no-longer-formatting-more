@@ -25,6 +25,7 @@ import { initialState } from './rounds.ts'
 import { extOf, PAPER_EXTS as PAPER_EXTS_OF, SAMPLE_EXTS, SPEC_EXTS } from './intake.ts'
 import { type BoundInputs, boundFromEnv, combineFormatSpecs, formatFilesProblem } from './inputs.ts'
 import { hydrateStateFromDir } from './index.ts'
+import { alignAgentRequestIfDefaultOfficialBroken } from './model-preflight.ts'
 import { markSearchedCandidateConfirmed, resolveSearchedSpecForPrepare, SEARCH_ASK_ID, searchFormatSpec } from './search-format.ts'
 import { type Intake, type IntakeFile, MODE_LABELS, MODE_TOOLS, MODES, type Mode, PROGRESS_SERVICE, type SessionState, STATE_SERVICE, TOOL, type ToolName } from './shared.ts'
 import {
@@ -301,9 +302,11 @@ export function apply(ctx: Context, config: Config): void {
 
   const explicitChildEffort = config.childReasoningEffort || process.env.NLFM_CHILD_EFFORT || ''
   ctx.on('agent/request', async (payload, next) => {
-    const req = await next()
+    const rawReq = await next()
+    const agentObj = (payload as { agent?: unknown } | undefined)?.agent
+    const req = await alignAgentRequestIfDefaultOfficialBroken(ctx, agentObj, rawReq)
     const baseEffort = config.reasoningEffort || (req as { reasoningEffort?: string }).reasoningEffort || ''
-    const child = isChildAgent((payload as { agent?: unknown } | undefined)?.agent)
+    const child = isChildAgent(agentObj)
     if (child) {
       if (explicitChildEffort) return { ...req, reasoningEffort: explicitChildEffort as never }
       // DeepSeek 适配器（off | low | high | max）下父会话设了 max 时，子 agent 自动降为 low，避免多轮工具调用消耗巨额思考 Token

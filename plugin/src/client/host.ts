@@ -194,3 +194,81 @@ export function triggerHostNewSession(doc: Document | undefined = typeof documen
   btn.click()
   return true
 }
+
+/** 打开宿主设置面板（兼容直接设置按钮与 AccountMenu 二级菜单，API密钥或额度报错时自动切到「模型」分页）。 */
+export function triggerHostOpenSettings(
+  doc: Document | undefined = typeof document !== 'undefined' ? document : undefined,
+  opts: { preferModels?: boolean } = {},
+): boolean {
+  if (!doc) return false
+  const clickModelsTab = () => {
+    const candidates = doc.querySelectorAll?.<HTMLElement>('[role="dialog"] button, [role="dialog"] [role="tab"], [role="dialog"] a') ?? []
+    for (const el of Array.from(candidates)) {
+      const label = (el.getAttribute?.('aria-label') || el.textContent || '').trim()
+      if (label === '模型' || label === 'Models') {
+        el.click()
+        return true
+      }
+    }
+    return false
+  }
+  const directTrigger = doc.querySelector<HTMLButtonElement>(
+    'button[aria-haspopup="dialog"][aria-label="设置"], button[aria-haspopup="dialog"][aria-label="Settings"], button[aria-label="设置"], button[aria-label="Settings"]',
+  )
+  if (directTrigger && !directTrigger.disabled) {
+    if (directTrigger.getAttribute('aria-expanded') !== 'true') {
+      directTrigger.click()
+    }
+    if (opts.preferModels !== false && typeof setTimeout === 'function') {
+      setTimeout(() => {
+        clickModelsTab()
+      }, 80)
+    }
+    return true
+  }
+  const accountLauncher = doc.querySelector<HTMLButtonElement>(
+    '[class*="_triggerRow"] button[aria-haspopup="menu"], [class*="_triggerRow"] button',
+  )
+  if (accountLauncher && !accountLauncher.disabled) {
+    if (accountLauncher.getAttribute('aria-expanded') !== 'true') {
+      accountLauncher.click()
+    }
+    if (typeof setTimeout === 'function') {
+      setTimeout(() => {
+        const menuItems = doc.querySelectorAll?.<HTMLElement>('[role="menu"] [role="menuitem"], [role="menu"] button') ?? []
+        for (const item of Array.from(menuItems)) {
+          const text = (item.getAttribute?.('aria-label') || item.textContent || '').trim()
+          if (/^(设置|Settings)\b/.test(text) || text.includes('设置') || /\bSettings\b/i.test(text)) {
+            item.click()
+            break
+          }
+        }
+        if (opts.preferModels !== false) {
+          setTimeout(() => {
+            clickModelsTab()
+          }, 80)
+        }
+      }, 60)
+    }
+    return true
+  }
+  return clickModelsTab()
+}
+
+/** 兜底扫描当前可见对话区是否出现了宿主渲染的「本轮运行失败 / API密钥无效」提示。 */
+export function readDomTurnErrorText(
+  root: ParentNode | null | undefined = typeof document !== 'undefined' ? document : undefined,
+): string {
+  if (!root || typeof (root as Document).querySelectorAll !== 'function') return ''
+  const nodes = (root as Document).querySelectorAll('[role="alert"], [class*="_turnError"], [class*="_failure"], [class*="_error"]')
+  for (const el of Array.from(nodes)) {
+    if (el.closest?.('[hidden], [aria-hidden="true"], [data-nlfm-retry-dock], [data-nlfm-panel]')) continue
+    const t = (el.textContent ?? '').replace(/\s+/g, ' ').trim()
+    if (!t) continue
+    if (/API\s*密钥无效|API key is invalid/i.test(t)) return 'API密钥无效'
+    if (/当前请求的额度已用尽|quota/i.test(t)) return '当前请求的额度已用尽'
+    if (/请先登录\s*DeepSeek|退出\s*DeepSeek\s*登录|Sign in to DeepSeek/i.test(t)) return '请先登录DeepSeek账号'
+    if (/本轮运行失败/.test(t)) return t.replace(/^.*本轮运行失败\s*/, '').trim() || '本轮运行失败'
+  }
+  return ''
+}

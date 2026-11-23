@@ -3,7 +3,7 @@
  * 不碰 DOM，测试直接跑。
  */
 import { partName } from '../groups.ts'
-import { formatPhrase } from '../intake.ts'
+import { formatPhrase, startText } from '../intake.ts'
 import { firstSpot, pageEntries, pairSpots, type Spot } from '../locate.ts'
 import type { Ask, CheckReport, CheckResult, FlowEntry, FormatItem, HonestReviewItem, Round, SessionState } from '../shared.ts'
 
@@ -442,6 +442,166 @@ export function isStoppedMidway(s: SessionState, sessionRunning?: boolean): bool
   return false
 }
 
+export interface RetryBanner {
+  /** auth: API密钥无效或未登录；quota: 额度不足或限流；error: 其他报错或首轮未跑通；paused: 手动停止的中途恢复 */
+  kind: 'auth' | 'quota' | 'error' | 'paused'
+  title: string
+  detail: string
+  buttonLabel: string
+  prompt: string
+  showOpenSettings?: boolean
+}
+
+/** 点「一键重试 / 继续往下走」时替用户发给同一会话的自然中文指令（复用已上传附件与已完成缓存，无需重传文件）。 */
+export function retryPromptForState(s: SessionState): string {
+  if (s.step === 'intake') {
+    if (s.asks.some((a) => a.id === 'confirm-searched-spec' && a.chosen === 'confirm')) {
+      return '我已确认用搜到的这份格式规范，请继续开始。'
+    }
+    if (s.intake) return startText(s.mode, s.intake)
+    if (s.mode === 'check') return '请按我刚才发的文件重新开始检查。'
+    if (s.mode === 'step') return '请按我刚才发的文件重新开始，一步步来。'
+    return '请按我刚才发的文件重新开始排。'
+  }
+  if (s.step === 'deliver') {
+    return '刚才请求没跑通，请按我上一条消息的要求重试。'
+  }
+  return '请接着刚才停下的地方继续往下做。'
+}
+
+function summarizeOtherFailure(code: string | undefined, message: string): string {
+  if (code === 'INTERRUPTED') return '服务重启导致本轮中断'
+  if (code === 'BLOCKED') return '本轮请求被拦截'
+  if (code === 'MAX_TOKENS') return '已达到单轮输出上限'
+  const cleaned = tightenCjkSpacing(message.replace(/\s+/g, ' ').trim())
+  if (!cleaned || cleaned === '本轮运行失败') return ''
+  if (/network|fetch failed|econn|socket|timeout|timed out|upstream/i.test(cleaned)) return '网络连接或上游响应超时'
+  return cleaned.length > 36 ? `${cleaned.slice(0, 36)}…` : cleaned
+}
+
+/** 计算当前会话是否需要展示「一键重试」或「继续往下走」横幅（左侧对话底栏、顶栏与右侧面板同源调用）。 */
+export function retryBannerOf(
+  s: SessionState | undefined,
+  opts: { sessionRunning?: boolean; promptAttempted?: boolean; domTurnErrorText?: string; now?: number } = {},
+): RetryBanner | undefined {
+  if (!s) return undefined
+  if (opts.sessionRunning === true || Boolean(s.activeStage)) return undefined
+  const waitingSearchConfirm = s.step === 'intake' && s.asks.some((a) => a.id === 'confirm-searched-spec' && !a.chosen)
+  const prompt = retryPromptForState(s)
+  const fileNote = s.intake?.paper.name
+    ? `已上传的《${s.intake.paper.name}》等文件都留着，不用重传`
+    : '已上传的文件和完成的进度都留着，不用重传'
+
+  const effErr = s.turnError ?? (opts.domTurnErrorText ? { message: opts.domTurnErrorText, at: opts.now ?? 0 } : undefined)
+  if (effErr) {
+    if (effErr.code === 'ABORTED') {
+      if (s.step === 'deliver') return undefined
+      if (s.step === 'intake') {
+        return {
+          kind: 'error',
+          title: '刚才已停止，点一键重试即可重新开始',
+          detail: `${fileNote}；点「一键重试」马上继续。`,
+          buttonLabel: '一键重试',
+          prompt,
+        }
+      }
+      return {
+        kind: 'paused',
+        title: '已暂停，做完的进度都留着',
+        detail: '刚才中断了当前轮次；直接点「继续往下走」就能接着做，无需从历史消息分支。',
+        buttonLabel: '继续往下走',
+        prompt,
+      }
+    }
+    const code = effErr.code ?? ''
+    const status = effErr.status
+    const msg = effErr.message ?? ''
+    const isAuth =
+      code === 'AUTH' ||
+      code === 'ACCOUNT_SIGN_IN_REQUIRED' ||
+      code === 'ACCOUNT_SIGNED_OUT' ||
+      status === 401 ||
+      status === 403 ||
+      /api[\s_-]*key|密钥|unauthorized|invalid.*key|authentication|登录.*deepseek|sign[\s_-]*in/i.test(msg)
+    if (isAuth) {
+      const isSignIn =
+        code === 'ACCOUNT_SIGN_IN_REQUIRED' ||
+        code === 'ACCOUNT_SIGNED_OUT' ||
+        /登录.*deepseek|退出.*登录|sign[\s_-]*in/i.test(msg)
+      return {
+        kind: 'auth',
+        title: isSignIn ? '本轮未跑通：账号登录状态已失效' : '本轮未跑通：API密钥无效或未配置',
+        detail: isSignIn
+          ? `请先点左下角「设置」重新登录账号（或在「设置 → 模型」填好有效的API密钥），再点「一键重试」。${fileNote}。`
+          : `请先点左下角「设置 → 模型」填好有效的API密钥，再点「一键重试」。${fileNote}。`,
+        buttonLabel: '一键重试',
+        prompt,
+        showOpenSettings: true,
+      }
+    }
+    const isQuota =
+      code === 'QUOTA' ||
+      code === 'ACCOUNT_QUOTA' ||
+      status === 402 ||
+      status === 429 ||
+      /quota|balance|insufficient|额度|余额不足|rate[\s_-]*limit/i.test(msg)
+    if (isQuota) {
+      return {
+        kind: 'quota',
+        title: '本轮未跑通：接口额度不足或请求受限',
+        detail: `请充值模型额度、切换可用模型或稍候片刻，再点「一键重试」。${fileNote}。`,
+        buttonLabel: '一键重试',
+        prompt,
+        showOpenSettings: true,
+      }
+    }
+    const shortReason = summarizeOtherFailure(code, msg)
+    return {
+      kind: 'error',
+      title: shortReason ? `本轮未跑通：${shortReason}` : '刚才这一轮没跑通',
+      detail: `${fileNote}；点「一键重试」即可直接继续。`,
+      buttonLabel: '一键重试',
+      prompt,
+    }
+  }
+
+  if (s.error && opts.sessionRunning === false) {
+    return {
+      kind: 'error',
+      title: '刚才这一步遇到了问题，可一键重试',
+      detail: `${fileNote}；排查后点「一键重试」即可接着往下做。`,
+      buttonLabel: '一键重试',
+      prompt,
+    }
+  }
+
+  if (s.step === 'intake' && !waitingSearchConfirm && opts.sessionRunning === false && Boolean(s.intake) && opts.promptAttempted !== false) {
+    const now = opts.now ?? Date.now()
+    const freshBeforePrompt = opts.promptAttempted === undefined && now - s.intake!.at < 1500
+    if (!freshBeforePrompt) {
+      return {
+        kind: 'error',
+        title: '刚才没跑起来，点一键重试即可继续',
+        detail: `${fileNote}；若提示密钥或网络异常，修好后直接点「一键重试」即可开始。`,
+        buttonLabel: '一键重试',
+        prompt,
+        showOpenSettings: true,
+      }
+    }
+  }
+
+  if (isStoppedMidway(s, opts.sessionRunning)) {
+    return {
+      kind: 'paused',
+      title: '已暂停，做完的进度都留着',
+      detail: '刚才中断了当前轮次；直接点「继续往下走」就能接着做，无需从历史消息分支。',
+      buttonLabel: '继续往下走',
+      prompt,
+    }
+  }
+  return undefined
+}
+
 /** 一步步来（或重排）是否已完成第二遍查证微调，用于精确区分第二站（初稿）与第三站（交付前）。 */
 export function isVerifyRoundDone(
   s: (Pick<SessionState, 'rounds' | 'output' | 'step'> & { mode?: SessionState['mode']; loopPaused?: boolean }) | undefined,
@@ -518,6 +678,14 @@ export function headline(s: SessionState, opts: { sessionRunning?: boolean } = {
   const fmt = s.profile.name ? `「${s.profile.name}」` : s.intake ? formatPhrase(s.intake) : ''
   const running = opts.sessionRunning === true || !!s.activeStage
   const stopped = isStoppedMidway(s, opts.sessionRunning)
+  const retry = !running ? retryBannerOf(s, opts.sessionRunning !== undefined ? { sessionRunning: opts.sessionRunning } : {}) : undefined
+
+  if (retry && retry.kind !== 'paused') {
+    return {
+      title: retry.title,
+      sub: retry.detail,
+    }
+  }
 
   if (s.step === 'intake') {
     const waitingSearchConfirm = s.asks.some((a) => a.id === 'confirm-searched-spec' && !a.chosen)

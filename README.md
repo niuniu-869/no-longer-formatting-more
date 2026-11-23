@@ -149,7 +149,7 @@ dsh --profile thesis
 
 - **本机字体自动识别**：无需手配字体路径，系统自动扫描系统及Office/WPS/TeX字库目录，必要时派只读子Agent查找并缓存于`<DSH_HOME>/nlfm-fonts-cache.json`；未装传统微软字库时自动启用开源兼容字库（Fandol、思源、TeX Gyre、Liberation）兜底。可用`./nlfm fonts`查看识别结果。
 - **第3步不能省**：必须从`web`模板新建profile才会带上网页界面；若跳过直接执行`plugin add`，建出的空profile没有网页端。
-- **引擎寻址说明**：插件运行时直接加载本仓库`engine/`源码；若之后不在仓库根目录启动`dsh`，补设环境变量`NLFM_ENGINE=/path/to/no-longer-formatting-more/engine/src/index.ts`即可。首次打开页面后在「设置→模型」填好API密钥即可开排。
+- **引擎寻址、开排前模型预检与失败一键重试**：插件运行时直接加载本仓库`engine/`源码；若之后不在仓库根目录启动`dsh`，补设环境变量`NLFM_ENGINE=/path/to/no-longer-formatting-more/engine/src/index.ts`即可。点击「开始排 / 开始 / 开始检查」时，插件会先在插件层用1-token流式探针实测模型连通性（若新建`thesis`等profile的默认路由仍停在无密钥的`deepseek-official`、而本机已登录`deepseek-account`，会自动对齐到已登录的DeepSeek账号路由；若均不可用则当场拦截不发消息，直接给出「**打开模型设置**」入口）。运行中途若遇额度耗尽或网络中断，对话输入框正上方、会话顶栏与右侧面板均会同步提供「**一键重试**」，已上传文件无需重传。
 - **GitHub自动更新与一键更新**：
   - **网页内一键更新与自动更新**：新会话交件页底部内置GitHub版本栏（默认开启「**自动更新**」，会在`dsh`空闲且本地仓库无未提交修改时自动从GitHub拉取最新提交、重编插件、更新profile并热刷新内存排版引擎）；发现远端新提交时，新会话页与会话顶栏均会浮现「**发现新版本·一键更新**」按钮，点击即可一键完成拉取、编译与安装。
   - **命令行一键更新**：在仓库根目录执行`./nlfm update`即可从GitHub拉取最新代码并自动升级本机所有已安装本插件的`dsh` profile（可用`./nlfm update --check`只查远端版本，或`./nlfm update --auto on|off`切换后台自动更新）。

@@ -65,6 +65,10 @@ dsh plugin --profile <你的profile> add "$PWD/plugin/dsh-plugin-no-longer-forma
    - **宿主表现**：`dsh`进程重启后，插件内存不再持有历史会话的工作目录映射。
    - **插件缓解**：`/api/nlfm/state`、`/api/nlfm/file`与`/api/nlfm/download`在内存未命中时通过`sessionQuery`读取持久化会话头中的`cwd`，自动找回`<cwd>/.nlfm/<session>`并补齐`state.json`、`honest.json`、`check.json`及会话内`sample.pdf`预览地址，重启后打开历史会话仍可直接进行双页对照预览与下载。
 
+6. **新建Web Profile默认路由停在无密钥`deepseek-official`导致`HTTP 401`及失败后缺少一键重试（`0.2.2-rc.5`实测）**
+   - **宿主表现**：`dsh-base`的`agent-default-model`默认指向`provider: deepseek-official`（API Key路由）。当用户在其他profile已登录DeepSeek账号、再新建`thesis`等profile时，默认路由未切至`deepseek-account`，启动后`llm-deepseek-api-key`请求`/models`返回`HTTP 401`，会话直接报「本轮运行失败 API 密钥无效」，且对话区无原位重试入口。
+   - **插件缓解**：新增`POST /api/nlfm/preflight`开排前连通性预检与路由自动对齐。点击「开始排 / 开始 / 开始检查」时，插件先在插件层发起极小1-token流式实测：若会话未显式锁定`deepseek-official`且本机`deepseek-account`已登录可用，自动将本会话与profile默认路由对齐至`deepseek-account`；若所有路由均不可用（密钥无效、未登录、欠费或断网），当场在插件层拦截，保留交件区已选文件不发出半截消息，并给出「打开模型设置」按钮。若运行中途出现轮次失败，输入框正上方、会话顶栏与右侧面板同步弹出「一键重试」，复用已上传文件直接续跑，无需重建会话或重传。
+
 ## 无界面（Headless）模式配置
 
 无界面命令行运行（`dsh --profile <profile> --json "<任务>"`）不经过网页端的preset注册表，需在对应无界面profile的`<DSH_HOME>/profiles/<你的无界面profile>/cordis.patch.yml`中将Agent入口挂到宿主级：

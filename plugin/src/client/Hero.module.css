@@ -602,6 +602,33 @@
   margin: 4px 0 0 2px;
   color: var(--dsw-alias-state-error-primary, #c8372a);
   font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.preflightAlert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 0.5px solid color-mix(in srgb, var(--nlfm-red) 45%, var(--dsw-alias-border-l3));
+  background: color-mix(in srgb, var(--nlfm-red) 6%, var(--dsw-alias-bg-base));
+}
+
+.preflightAlert .error {
+  flex: 1 1 240px;
+  margin: 0;
+}
+
+.preflightActs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .seat {
@@ -615,6 +642,104 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   vertical-align: middle;
+}
+
+/* 会话中途失败或暂停后，输入框正上方的「一键重试」横幅 */
+.retryDock {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 4px var(--dsh-composer-side-clearance, 16px) 8px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-base);
+}
+
+.retryError {
+  border-color: color-mix(in srgb, var(--nlfm-red) 45%, var(--dsw-alias-border-l3));
+  background: color-mix(in srgb, var(--nlfm-red) 5%, var(--dsw-alias-bg-base));
+}
+
+.retryPaused {
+  border-color: color-mix(in srgb, var(--nlfm-blue) 40%, var(--dsw-alias-border-l3));
+  background: color-mix(in srgb, var(--nlfm-blue) 5%, var(--dsw-alias-bg-base));
+}
+
+.retryBody {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.retryTitle {
+  display: block;
+  font: 700 13.5px/1.4 var(--nlfm-display);
+  color: var(--dsw-alias-label-primary);
+}
+
+.retrySub {
+  margin: 2px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.retryManual {
+  margin: 4px 0 0;
+  color: var(--nlfm-blue);
+  font-size: 12px;
+}
+
+.retryActs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.retryBtn {
+  min-height: 36px;
+  padding: 6px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--nlfm-blue);
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.retryBtn:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.retryGhost {
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.retryGhost:hover:not(:disabled) {
+  border-color: var(--nlfm-blue);
+  color: var(--nlfm-blue);
+}
+
+.retryBtn:disabled,
+.retryGhost:disabled {
+  opacity: 0.55;
+  cursor: progress;
 }
 
 /* 窄屏（含手机390×844）：触控尺寸≥38–44px，字号≥12px，三张卡片一行，两个交件位上下排 */
@@ -687,6 +812,22 @@
     width: 100%;
     min-height: 44px;
     font-size: 14px;
+  }
+  .retryDock {
+    flex-direction: column;
+    align-items: stretch;
+    margin-left: 12px;
+    margin-right: 12px;
+    gap: 10px;
+  }
+  .retryActs {
+    width: 100%;
+  }
+  .retryBtn,
+  .retryGhost {
+    flex: 1 1 auto;
+    min-height: 40px;
+    text-align: center;
   }
 }
 

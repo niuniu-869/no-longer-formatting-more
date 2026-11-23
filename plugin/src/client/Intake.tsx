@@ -8,10 +8,10 @@ import { type DragEvent, type ReactNode, useEffect, useRef, useState } from 'rea
 import {
   acceptOf, canBe, cleanSearchQuery, duplicateIntakeProblem, extOf, type FormatKind, FORMAT_EXTS, formatPhrase, formatProblem, guessFormatKind, isWordExt, missingFor, PAPER_EXTS, paperProblem, SAMPLE_EXTS, sameFileLike, START_LABEL, startText,
 } from '../intake.ts'
-import type { IntakeFile, Mode } from '../shared.ts'
+import type { IntakeFile, Mode, ModelPreflightResult } from '../shared.ts'
 import css from './Hero.module.css'
-import type { FileUploadLike, SessionsLike } from './host.ts'
-import { api } from './pdf.ts'
+import { type FileUploadLike, type SessionsLike, triggerHostOpenSettings } from './host.ts'
+import { api, checkModelPreflight } from './pdf.ts'
 import { UpdateBar } from './UpdateBar.tsx'
 
 /** 交件区里的一个文件：浏览器拿着文件本身，界面用名字、大小和可选的内容哈希。 */
@@ -66,7 +66,7 @@ export const sizeText = (bytes: number): string =>
 const extTag = (name: string): string => (/\.([^.]+)$/.exec(name)?.[1] ?? '').slice(0, 4).toUpperCase()
 
 /** 交件区本身（无状态，方便测试）。 */
-export function IntakeView({ mode, draft, profiles, profilesError, errors, busy, error, on }: {
+export function IntakeView({ mode, draft, profiles, profilesError, errors, busy, error, preflightBlock, on, onOpenSettings, onUseAlternativeRoute }: {
   mode: Mode
   draft: Draft
   /** 内置的学校；还没取到是 undefined。 */
@@ -76,7 +76,11 @@ export function IntakeView({ mode, draft, profiles, profilesError, errors, busy,
   /** 在上传、在发：一句进度。 */
   busy?: string
   error?: string
+  /** 开排前模型连通性预检拦截信息（不可用时直接在交件区提供打开模型设置 / 一键切已登录账号按钮）。 */
+  preflightBlock?: ModelPreflightResult
   on: IntakeHandlers
+  onOpenSettings?: () => void
+  onUseAlternativeRoute?: (route: { provider: string; model: string }) => void
 }) {
   const dupError = duplicateIntakeProblem(draft)
   const missing = missingFor(mode, draft)
@@ -180,7 +184,37 @@ export function IntakeView({ mode, draft, profiles, profilesError, errors, busy,
           {START_LABEL[mode]}
         </button>
       </div>
-      {error && <p role="alert" className={css.error} data-nlfm-intake-error="">{error}</p>}
+      {error && (
+        <div role="alert" className={css.preflightAlert} data-nlfm-intake-error="">
+          <p className={css.error}>{error}</p>
+          {(preflightBlock || /密钥|模型|登录|额度/.test(error)) && (onOpenSettings || (preflightBlock?.alternativeRoute && onUseAlternativeRoute)) && (
+            <div className={css.preflightActs}>
+              {preflightBlock?.alternativeRoute && onUseAlternativeRoute && (
+                <button
+                  type="button"
+                  className={css.retryBtn}
+                  disabled={!!busy}
+                  data-nlfm-intake-use-account=""
+                  onClick={() => onUseAlternativeRoute(preflightBlock.alternativeRoute!)}
+                >
+                  改用{preflightBlock.alternativeRoute.label}开始
+                </button>
+              )}
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  className={css.retryGhost}
+                  disabled={!!busy}
+                  data-nlfm-intake-open-settings=""
+                  onClick={onOpenSettings}
+                >
+                  打开模型设置
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </section>
   )
 }
@@ -427,6 +461,7 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
   const [errors, setErrors] = useState<{ paper?: string; format?: string }>({})
   const [busy, setBusy] = useState<string>()
   const [error, setError] = useState('')
+  const [preflightBlock, setPreflightBlock] = useState<ModelPreflightResult>()
   const [profiles, setProfiles] = useState<SchoolProfile[]>()
   const [profilesError, setProfilesError] = useState<string>()
   const [attempt, setAttempt] = useState(0)
@@ -511,7 +546,7 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
     },
   }
 
-  async function begin(): Promise<void> {
+  async function begin(adoptRoute?: { provider: string; model: string }): Promise<void> {
     if (missingFor(mode, draft) || busy) return
     const uploader = fileUpload()
     const svc = sessions()
@@ -520,8 +555,17 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
       return
     }
     setError('')
+    setPreflightBlock(undefined)
     try {
       await ensurePreset?.(mode)
+      setBusy('正在检测模型连接…')
+      const pre = await checkModelPreflight(sessionId, adoptRoute ? { adoptRoute } : {})
+      if (!pre.ok) {
+        setBusy(undefined)
+        setPreflightBlock(pre)
+        setError(pre.error ?? '当前模型不可用，请先在「设置 → 模型」配置有效密钥或登录DeepSeek账号后再点开始。')
+        return
+      }
       const up = async (f: File & Picked, what: string): Promise<UploadedRef> => {
         setBusy(`正在上传${what}《${f.name}》…`)
         const r = await uploader.upload(sessionId, f, f.name, undefined, (p) => {
@@ -580,7 +624,23 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
 
   return (
     <>
-      <IntakeView mode={mode} draft={draft} profiles={profiles} {...(profilesError ? { profilesError } : {})} errors={errors} {...(busy ? { busy } : {})} error={error} on={on} />
+      <IntakeView
+        mode={mode}
+        draft={draft}
+        profiles={profiles}
+        {...(profilesError ? { profilesError } : {})}
+        errors={errors}
+        {...(busy ? { busy } : {})}
+        error={error}
+        {...(preflightBlock ? { preflightBlock } : {})}
+        on={on}
+        onOpenSettings={() => {
+          triggerHostOpenSettings(typeof document !== 'undefined' ? document : undefined, { preferModels: true })
+        }}
+        onUseAlternativeRoute={(route) => {
+          void begin(route)
+        }}
+      />
       <UpdateBar />
     </>
   )
