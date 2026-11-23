@@ -1,6 +1,6 @@
 # DeepSeek Harness（dsh）兼容性说明
 
-本插件基于`dsh 0.2.1-rc.2`接口开发并完整验证，同时兼容尚无`workingDirectory`宿主服务的`dsh 0.2.0.x`版本以及`0.2.2.x`版本（在有`workingDirectory`服务时优先调用`workingDirectory.ensure`，在`0.2.0.x`环境下自动回退读取`session.header.cwd`）。安装`dsh`本体请参考其官方发行说明。装好`dsh`后，在本仓库根目录执行以下命令完成构建与插件安装：
+本插件基于`dsh 0.2.2-rc.5`接口开发并完整验证。安装`dsh`本体请参考其官方发行说明。装好`dsh 0.2.2-rc.5`后，在本仓库根目录执行以下命令完成构建与插件安装：
 
 ```bash
 pnpm --dir engine install
@@ -45,7 +45,7 @@ dsh plugin --profile <你的profile> add "$PWD/plugin/dsh-plugin-no-longer-forma
 - preset中的`maxConcurrentAgents`固定设为`8`；若需更高并发，需先在profile配置中调高宿主的`maxActiveSubagents`。
 - 子Agent自动继承当前`dsh`会话所选的模型与推理强度（DeepSeek官方模型推理强度档位为`off`、`low`、`high`、`max`，无`xhigh`）。插件不在代码里写死模型名或供应商。
 
-## 网页宿主行为边界与插件侧缓解（`0.2.1-rc.2`实测）
+## 网页宿主行为边界与插件侧缓解（`0.2.2-rc.5`实测）
 
 在不修改全局`dsh`安装包的前提下，插件针对网页宿主的5项原生行为做了体验兜底：
 
@@ -93,4 +93,4 @@ dsh plugin --profile <你的profile> add "$PWD/plugin/dsh-plugin-no-longer-forma
 
 ## 升级核验建议
 
-上述接口与行为均基于`dsh 0.2.1-rc.2`实测整理。升级`dsh`版本后，请先运行`pnpm --dir plugin typecheck && pnpm --dir plugin test`，再在网页模式与无界面模式各做一次端到端冒烟验证。
+上述接口与行为均基于`dsh 0.2.2-rc.5`实测整理。升级`dsh`版本后，请先运行`pnpm --dir plugin typecheck && pnpm --dir plugin test`，再在网页模式与无界面模式各做一次端到端冒烟验证。

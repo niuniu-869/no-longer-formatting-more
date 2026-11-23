@@ -156,7 +156,7 @@ export async function extractImages(data: Uint8Array): Promise<PageImage[]> {
   pdfjsPromise ??= import('pdfjs-dist/legacy/build/pdf.mjs')
   const lib = await pdfjsPromise
   const { OPS } = lib
-  const task = lib.getDocument({ data: new Uint8Array(data), disableFontFace: true, verbosity: 0, standardFontDataUrl: path.join(PDFJS_DIR, 'standard_fonts') + path.sep })
+  const task = lib.getDocument({ data: new Uint8Array(data), disableFontFace: true, verbosity: 0, standardFontDataUrl: pathToFileURL(path.join(PDFJS_DIR, 'standard_fonts') + path.sep).href })
   const pdf = await task.promise
   const out: PageImage[] = []
   try {

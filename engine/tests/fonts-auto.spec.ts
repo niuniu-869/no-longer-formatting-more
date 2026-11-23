@@ -247,6 +247,14 @@ describe('discoverLocalFonts、stageFontDir 与 nlfm fonts --json CLI', () => {
     const readBack = fontTableFromDir(stagedDir)
     expect(Object.keys(readBack).sort()).toEqual([...FONT_SLOTS].sort())
     expect(readBack['Times New Roman']?.bold).toBeDefined()
+    if (process.platform === 'win32') {
+      for (const name of fs.readdirSync(stagedDir)) {
+        const stat = fs.lstatSync(path.join(stagedDir, name))
+        expect(stat.isSymbolicLink()).toBe(false)
+        expect(stat.isFile()).toBe(true)
+        expect(stat.size).toBeGreaterThan(0)
+      }
+    }
   })
 
   it('命令行 nlfm fonts --fonts <目录> --stage <目录> --json 输出完整字库诊断', () => {

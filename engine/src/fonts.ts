@@ -1225,7 +1225,7 @@ export function fontFileForPdf(filePath: string): string {
     return filePath
   }
   const ext = path.extname(realPath).toLowerCase()
-  if (ext === '.ttc' || ext === '.otc') return filePath
+  if (ext === '.ttc' || ext === '.otc') return realPath
 
   const cacheKey = `${realPath}:${st.size}:${st.mtimeMs}`
   const cached = pdfFontCache.get(cacheKey)
@@ -1241,13 +1241,13 @@ export function fontFileForPdf(filePath: string): string {
       fs.closeSync(fd)
     }
     if (!VALID_SFNT_MAGICS.has(magic)) {
-      pdfFontCache.set(cacheKey, filePath)
-      return filePath
+      pdfFontCache.set(cacheKey, realPath)
+      return realPath
     }
     const cleaned = stripDuplicateKangxiCmap(fs.readFileSync(realPath))
     if (!cleaned) {
-      pdfFontCache.set(cacheKey, filePath)
-      return filePath
+      pdfFontCache.set(cacheKey, realPath)
+      return realPath
     }
     const cacheDir = path.join(os.tmpdir(), `nlfm-clean-fonts-${process.getuid?.() ?? 0}`)
     fs.mkdirSync(cacheDir, { recursive: true })
@@ -1261,12 +1261,12 @@ export function fontFileForPdf(filePath: string): string {
     pdfFontCache.set(cacheKey, outFile)
     return outFile
   } catch {
-    return filePath
+    return realPath
   }
 }
 
 /**
- * 将 FontTable 物化到一个标准字体目录（优先符号链接，权限不足时回退复制文件；对含共享 GID 康熙部首的单字体自动写入剥离后的副本），
+ * 将 FontTable 物化到一个标准字体目录（POSIX 优先符号链接，Windows 和权限不足时复制文件；对含共享 GID 康熙部首的单字体自动写入剥离后的副本），
  * 使用 KNOWN 标准文件名并保留原文件扩展名（.ttc/.ttf/.otf），保证 fontTableFromDir(targetDir) 可完整读回。
  */
 export function stageFontDir(table: FontTable, targetDir: string): string {
@@ -1309,6 +1309,12 @@ export function stageFontDir(table: FontTable, targetDir: string): string {
       } catch {
         /* 读取失败时退回原文件链接或复制 */
       }
+    }
+    // Chromium loads fonts from local file:// pages. On Windows it can resolve
+    // the source file but rejects the staged symlink, so materialize a real file.
+    if (process.platform === 'win32') {
+      fs.copyFileSync(realSrc, dest)
+      return
     }
     try {
       fs.symlinkSync(realSrc, dest)

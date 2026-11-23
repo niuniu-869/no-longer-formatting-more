@@ -4,6 +4,7 @@
 
 import { createRequire } from 'node:module'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { baseFontName } from '../fonts.ts'
 import { type ImageBox, type OpsTable, type Rule, type TextPaint, walkOperators } from './graphics.ts'
 
@@ -104,8 +105,8 @@ export async function extractLines(data: Uint8Array, opts: ExtractOptions = {}):
     disableFontFace: true,
     fontExtraProperties: true,
     verbosity: 0,
-    standardFontDataUrl: path.join(PDFJS_DIR, 'standard_fonts') + path.sep,
-    cMapUrl: path.join(PDFJS_DIR, 'cmaps') + path.sep,
+    standardFontDataUrl: pathToFileURL(path.join(PDFJS_DIR, 'standard_fonts') + path.sep).href,
+    cMapUrl: pathToFileURL(path.join(PDFJS_DIR, 'cmaps') + path.sep).href,
     cMapPacked: true,
   })
   const pdf = await task.promise

@@ -12,6 +12,7 @@
 
 import { createRequire } from 'node:module'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { matchesFont } from '../fonts.ts'
 import { extractLines, type Line, type PageLines } from './index.ts'
 
@@ -157,7 +158,7 @@ export function measurePage(pages: readonly PageLines[], page: number, opts: { c
 export async function pdfPageCount(data: Uint8Array): Promise<number> {
   const lib = await import('pdfjs-dist/legacy/build/pdf.mjs')
   const dir = path.dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'))
-  const task = lib.getDocument({ data: new Uint8Array(data), verbosity: 0, standardFontDataUrl: path.join(dir, 'standard_fonts') + path.sep })
+  const task = lib.getDocument({ data: new Uint8Array(data), verbosity: 0, standardFontDataUrl: pathToFileURL(path.join(dir, 'standard_fonts') + path.sep).href })
   const pdf = await task.promise
   try {
     return pdf.numPages

@@ -2,9 +2,9 @@
 
 给20页往上的长论文调格式，大概是世界上数一数二没有意义的工作。它既不锻炼脑力，也不会让人多掌握一门手艺，偏偏还要求人绷紧神经不能出一点差错；中英文双标题、中英文目录、前置罗马页码接正文阿拉伯页码、奇偶页不同页眉、跨页三线表续表头等一大堆稀奇古怪的规矩叠在一起，简直是一件**“全做对了没有任何奖励，漏掉一处就要被打回来受罚”**的天理难容的苦差事。
 
-`no-longer-formatting-more`是跑在[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh 0.2.1-rc.2`）里的AI论文排版工作台插件。把论文原稿（支持`docx`、老式`doc`与Markdown）和学校格式规定（支持`docx`、`doc`、`pdf`、`txt`、`md`、`html`及Word批注，没有格式文件时也可直接让Agent联网搜索官方规范交你确认）交给它，Agent会自动在你的电脑上找齐本机字体并读入，一键排版渲染出可直接打印提交的**PDF定稿**与同源**Word副本**；工作台右侧铺着一块深绿裁切垫，支持**左右两页并排核对**（左边摆往届范文或前页目录，右边摆成品页与蓝色物理标尺量线），按PDF物理坐标逐项实测尺寸给你看，全文正文一个字不改。
+`no-longer-formatting-more`是跑在[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh 0.2.2-rc.5`）里的AI论文排版工作台插件。把论文原稿（支持`docx`、老式`doc`与Markdown）和学校格式规定（支持`docx`、`doc`、`pdf`、`txt`、`md`、`html`及Word批注，没有格式文件时也可直接让Agent联网搜索官方规范交你确认）交给它，Agent会自动在你的电脑上找齐本机字体并读入，一键排版渲染出可直接打印提交的**PDF定稿**与同源**Word副本**；工作台右侧铺着一块深绿裁切垫，支持**左右两页并排核对**（左边摆往届范文或前页目录，右边摆成品页与蓝色物理标尺量线），按PDF物理坐标逐项实测尺寸给你看，全文正文一个字不改。
 
-`测试版（Beta）` · 运行于[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh 0.2.1-rc.2`） · `MIT许可证`
+`测试版（Beta）` · 运行于[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh 0.2.2-rc.5`） · `MIT许可证`
 
 [排版效果画廊](#排版效果单页实测对比与整本全要素画廊) · [双包系统架构](#双包架构agent理解编排与确定性排版测量引擎) · [案例四步流程](#案例全流程一篇乱稿是怎么一步步排成定稿的) · [核心技术原理](#核心原理002pt精度与四道防幻觉铁闸) · [三种工作模式](#三种工作模式一键排完一步步来只帮我查) · [跨校实测数据](#50所公开规范跨校实测) · [怎么装怎么跑](#怎么装怎么跑) · [隐私与安全](#隐私与安全) · [已知限制](#已知限制) · [English](#english)
 
@@ -129,15 +129,15 @@ sequenceDiagram
 
 | 依赖项 | 版本与说明 |
 |---|---|
-| **DeepSeek Harness（`dsh`）** | **`0.2.1-rc.2`**（完整验证版本，同时兼容`0.2.0.x`与`0.2.2.x`，安装见[dsh官方仓库](https://github.com/deepseek-ai/deepseek-harness)，宿主兼容说明见[`plugin/DSH-COMPAT.md`](plugin/DSH-COMPAT.md)）。DeepSeek官方模型最高推理强度为`max`（无`xhigh`）。 |
-| **Node.js与pnpm** | **Node.js 22**与**pnpm 12**。 |
+| **DeepSeek Harness（`dsh`）** | **`0.2.2-rc.5`**（当前验证版本，安装见[dsh官方仓库](https://github.com/deepseek-ai/deepseek-harness)，宿主兼容说明见[`plugin/DSH-COMPAT.md`](plugin/DSH-COMPAT.md)）。DeepSeek官方模型最高推理强度为`max`（无`xhigh`）。 |
+| **Node.js与pnpm** | **Node.js 24.9+**与**pnpm 12**。 |
 | **Chromium内核浏览器** | **Chrome、Chromium或Edge**（自动查找常见安装路径，也可设`NLFM_CHROME`显式指定）。 |
 | **MuPDF（`mutool`）** | 用于测量PDF物理坐标、核对文字层与生成页面预览图；可选配ImageMagick `montage`与poppler `pdffonts`。 |
 | **中英文字体** | **自动查找本机字库，开箱即用**（仓库不含任何字体文件；运行时自动扫描并由Agent查找本机已装字库，也支持用`NLFM_FONTS`显式指定目录）。 |
 
 ### 五步启动网页工作台（推荐）
 
-装好`dsh 0.2.1-rc.2`后，在仓库根目录执行以下五步即可开箱使用：
+装好`dsh 0.2.2-rc.5`后，在仓库根目录执行以下五步即可开箱使用：
 
 ```bash
 pnpm --dir engine install
@@ -206,7 +206,7 @@ pnpm --dir plugin typecheck && pnpm --dir plugin test
 
 ## English
 
-`no-longer-formatting-more` is a beta thesis-formatting workbench plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh 0.2.1-rc.2`), paired with a standalone zero-DSH-dependency TypeScript typesetting and physical PDF measurement CLI (`./nlfm`).
+`no-longer-formatting-more` is a beta thesis-formatting workbench plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh 0.2.2-rc.5`), paired with a standalone zero-DSH-dependency TypeScript typesetting and physical PDF measurement CLI (`./nlfm`).
 
 - **Dual-Package Architecture (`plugin/` × `engine/`)**:
   - **`plugin/` (Multi-Agent Orchestration & Web Workbench)**: Provides the three-mode web UI (deep-green cutting mat with **Single Page**, **Sample Compare**, and **Dual Spread** side-by-side proofing) and the Super Agent orchestrator (`nlfm_prepare` → `nlfm_loop` → `nlfm_deliver` / `nlfm_decide`), scheduling bounded parallel sub-agents (`≤8` slots) for read-only font discovery, 8-part spec parsing, role labeling, and targeted rework.
