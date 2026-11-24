@@ -174,6 +174,13 @@ export function staticTocEntries(doc: Doc): { part: Part; block: Extract<Part['b
   return doc.parts.flatMap((part) => part.blocks.filter((block): block is Extract<Part['blocks'][number], { kind: 'paragraph' }> => block.kind === 'paragraph' && block.role === 'toc-entry').map((block) => ({ part, block })))
 }
 
+/** 原稿把中文目录标题写成英文时，避免在没有任何英文题名的情况下输出空英文目录。 */
+export function shouldFallbackEnglishToc(entries: Record<Lang, readonly TocEntry[]>): boolean {
+  const hasEnglish = entries.en.some((e) => `${e.label ?? ''}${e.text}`.trim().length > 0)
+  const hasChinese = entries.zh.some((e) => `${e.label ?? ''}${e.text}`.trim().length > 0)
+  return !hasEnglish && hasChinese
+}
+
 interface GroupRun {
   group: PageGroup
   /** 页序（封面声明这一段直接给出）；不给就按各部分第一项的样式推。 */
@@ -229,7 +236,7 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
   const ordered: Doc = { ...doc, parts: [...covers, ...front, ...main] }
   if (ordered.parts.some((p, i) => p !== doc.parts[i])) warnings.push('文档里各部分的顺序和成品不同；成品按档案的顺序（全文/顺序）排')
 
-  const fp = front.map((p) => prepare(p, profile))
+  let fp = front.map((p) => prepare(p, profile))
   const mp = main.map((p) => prepare(p, profile))
   const layoutDoc: Doc = { ...doc, parts: [...fp, ...mp].map((x) => x.part) }
   const used = new Set<PartName>(partsUsed(layoutDoc))
@@ -276,7 +283,16 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
         entries.en.push({ id: hd.id, level, ...(el ? { label: el } : {}), text: hd.en ?? '' })
         if (!hd.en) noEn.push(`${hd.label ?? ''}${inlineText(hd.content)}`)
       }
-  if (noEn.length && fp.some((x) => x.toc === 'en')) warnings.push(`这些标题没有英文名，英文目录里题名留空：${noEn.join('、')}`)
+  // Word 文档有时把中文目录标题误写成“Table of Contents”。如果所有正文标题都没有英文名，
+  // 输出空英文目录比按已有中文条目生成目录更糟，按条目实际语言纠正这一个部分。
+  if (shouldFallbackEnglishToc(entries) && fp.some((x) => x.toc === 'en')) {
+    fp = fp.map((p) => {
+      if (p.toc !== 'en') return p
+      const { titleFont: _titleFont, ...rest } = p
+      return { ...rest, part: { ...p.part, kind: 'toc' }, toc: 'zh' }
+    })
+    warnings.push('原稿目录标题写成英文但条目没有英文题名，已按中文目录排，避免生成空目录')
+  } else if (noEn.length && fp.some((x) => x.toc === 'en')) warnings.push(`这些标题没有英文名，英文目录里题名留空：${noEn.join('、')}`)
 
   const own = !opts.workDir
   const workDir = opts.workDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'nlfm-typeset-'))
@@ -471,8 +487,8 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
             for (const pos of HEADER_POS) {
               const c = h.pieces[pos]
               const src = c ? (seq % 2 === 1 ? c.odd : c.even) : 'none'
-              if (src === 'title' && !doc.meta.title?.trim() && !notedHeaderIssues.has('missing-title')) {
-                notedHeaderIssues.add('missing-title')
+              if (src === 'title' && !doc.meta.title?.trim() && !notedHeaderIssues.has(`missing-title:${s.page}`)) {
+                notedHeaderIssues.add(`missing-title:${s.page}`)
                 const what = '页眉要求印论文题目，但原稿封面上未认出题目，页眉已留空（未用文件名代替），请补充论文题目'
                 review.push({ page: s.page, where: '页眉', what })
                 warnings.push(`第 ${s.page} 页 页眉：${what}`)

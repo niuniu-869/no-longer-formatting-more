@@ -66,7 +66,7 @@ export interface FanoutOutcome {
   errorRetries?: number
   /** 因为不要了（signal）没起或被撤下的任务下标。 */
   cancelled?: number[]
-  /** 模型服务拒收（内容审核、余额不足）的任务下标：没交、也不重起同一个请求（P15）。 */
+  /** 模型服务拒收（认证、内容审核、余额不足）的任务下标：没交、也不重起同一个请求（P15）。 */
   rejected?: number[]
   /** 拒收的报错原文（按任务）。 */
   rejections?: Rejection[]
@@ -102,12 +102,13 @@ export interface ChildFailure { message: string; code?: string; status?: number 
 
 /**
  * 出错分两类（P15）：
- * - 确定的（rejected）：模型服务拒收这个请求（400 INVALID_REQUEST，内容审核“Content Exists Risk”之类）、余额不足（402）。同一个请求重发多少次都一样，
+ * - 确定的（rejected）：模型服务拒收这个请求（401/403 认证失败、400 INVALID_REQUEST、内容审核“Content Exists Risk”之类）、余额不足（402）。同一个请求重发多少次都一样，
  *   不在同一名额上重起，交给调用方换一种喂法或如实交代。第五次全跑一篇的拆格式子 agent 起了 270 次、交了 0 次，252 次是按网关抖动重起的同一个请求。
  * - 暂时的（transient）：网关抖动（upstream_error、5xx、429）、超时、模型回的工具参数不是合法 JSON 之类，按 ERROR_BACKOFF 在同一名额上重起。
  */
-export function failureKind(f: ChildFailure | undefined): 'rejected' | 'quota' | 'transient' {
+export function failureKind(f: ChildFailure | undefined): 'auth' | 'rejected' | 'quota' | 'transient' {
   if (!f) return 'transient'
+  if (f.status === 401 || f.status === 403 || /^(?:AUTH|MISSING_CREDENTIAL|ACCOUNT_SIGN(?:ED_OUT|_IN_REQUIRED))$/i.test(f.code ?? '') || /invalid api key|missing credential|authentication failed|unauthorized|密钥无效|未配置凭证|登录状态/i.test(f.message)) return 'auth'
   if (f.status === 402 || /^QUOTA$/i.test(f.code ?? '') || /insufficient balance|余额不足/i.test(f.message)) return 'quota'
   if (/content exists risk|content[_ ]?(filter|policy|moderation)|risk control|sensitive|safety|内容(审核|安全|风险)|违规/i.test(f.message)) return 'rejected'
   if ((f.status === 400 || f.status === 422) && /INVALID_REQUEST|BAD_REQUEST/i.test(f.code ?? 'INVALID_REQUEST')) return 'rejected'
@@ -115,7 +116,7 @@ export function failureKind(f: ChildFailure | undefined): 'rejected' | 'quota' |
 }
 
 /** 被模型服务拒收的一次（按任务记）。 */
-export interface Rejection { index: number; label: string; kind: 'rejected' | 'quota'; message: string; code?: string; status?: number }
+export interface Rejection { index: number; label: string; kind: 'auth' | 'rejected' | 'quota'; message: string; code?: string; status?: number }
 
 /** 剩下的不够一个子 agent 起来干点什么，就不起了。 */
 export const MIN_START_MS = 30_000
@@ -196,12 +197,13 @@ export function pooledFanout(pool: SlotPool, runOne: RunOne, opts: { retryMs?: r
               timedOut.push(i)
               return
             }
-            // 模型服务拒收了这个请求（内容审核、余额不足）：同一个请求重发多少次都一样，不重起，交给调用方换一种喂法或如实交代（P15）
+            // 模型服务拒收了这个请求（认证、内容审核、余额不足）：同一个请求重发多少次都一样，不重起，交给调用方如实交代（P15）
             const kind = one.started && one.outcome === 'failed' ? failureKind(one.failure) : 'transient'
             if (kind !== 'transient') {
               rejected.push(i)
               rejections.push({ index: i, label: task.label, kind, message: one.failure!.message, ...(one.failure!.code ? { code: one.failure!.code } : {}), ...(one.failure!.status !== undefined ? { status: one.failure!.status } : {}) })
-              errors.push(`${task.label}：模型服务拒收（${one.failure!.message.replace(/\s*\(request_id[^)]*\)/, '')}）`)
+              const kindText = kind === 'auth' ? '认证失败' : kind === 'quota' ? '余额不足' : '拒收'
+              errors.push(`${task.label}：模型服务${kindText}（${one.failure!.message.replace(/\s*\(request_id[^)]*\)/, '')}）`)
               return
             }
             // 对话出错结束（网关、宿主报错）：不是子 agent 不交，等一会儿在同一个名额上再起，预算照样从再起时算、不超过截止

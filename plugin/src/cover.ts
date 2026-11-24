@@ -30,7 +30,11 @@ export async function mergeCoverFile(dir: string, values: Readonly<Record<string
 }
 
 interface ItemLike { part: string; prop: string; slot?: string; value?: unknown }
-interface DocLike { meta: Readonly<Record<string, string | undefined>>; metaFrom?: Readonly<Record<string, string>>; parts: readonly { kind: string }[] }
+interface DocLike {
+  meta: Readonly<Record<string, string | undefined>>
+  metaFrom?: Readonly<Record<string, string>>
+  parts: readonly { kind: string; blocks?: readonly { kind: string; id: string; level?: number; label?: string; content?: readonly InlineLike[] }[] }[]
+}
 type InlineLike = { t: string; text?: string }
 export interface RawLike { id: string; content: readonly InlineLike[]; table?: { rows: readonly (readonly { content: readonly InlineLike[] }[])[] } }
 
@@ -143,6 +147,19 @@ export function titleCandidate(text: string): string {
   if (formatChars / compact.length >= 0.5) return ''
 
   return title
+}
+
+/** 没有封面元数据时，从正文第一块明确的一级标题补齐页眉题目。章节标题不作为论文题目。 */
+export function titleFromFirstChapterHeading(
+  doc: Pick<DocLike, 'parts'>,
+  inlineText: (content: readonly InlineLike[]) => string,
+): { title: string; block?: string } {
+  const block = doc.parts.find((p) => p.kind === 'chapter')?.blocks?.[0]
+  if (!block || block.kind !== 'heading' || block.level !== 1 || !block.content) return { title: '' }
+  const raw = `${block.label ?? ''}${inlineText(block.content)}`.replace(/\s+/g, ' ').trim()
+  if (/^(?:第[一二三四五六七八九十百\d]+章|[一二三四五六七八九十百\d]+[、.．]|绪论|导论|引言|导言|结论|参考文献|附录|致谢)/u.test(raw)) return { title: '' }
+  const title = titleCandidate(raw)
+  return title ? { title, block: block.id } : { title: '' }
 }
 
 /** 原稿里某一块（或表格的某一格“表 id#r行c列”）的字，给人看认出来的值是从哪来的。 */

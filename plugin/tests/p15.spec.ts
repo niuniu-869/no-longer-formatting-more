@@ -56,6 +56,8 @@ describe('第 1 类：模型服务拒收', () => {
     const f = failureOfEvents([{ type: 'turn/start', data: { turn: 1 } }, REJECTED_EVENT])!
     expect(f).toEqual({ message: expect.stringContaining('Content Exists Risk'), code: 'INVALID_REQUEST', status: 400 })
     expect(failureKind(f)).toBe('rejected')
+    expect(failureKind({ message: 'Authentication Fails (invalid api key)', status: 401 })).toBe('auth')
+    expect(failureKind({ message: 'Forbidden', status: 403 })).toBe('auth')
     expect(failureKind({ message: 'Insufficient Balance', status: 402 })).toBe('quota')
     expect(failureKind({ message: 'upstream_error: 502 Bad Gateway', status: 502 })).toBe('transient')
     expect(failureKind({ message: 'stream ended', code: 'NETWORK' })).toBe('transient')
@@ -84,6 +86,30 @@ describe('第 1 类：模型服务拒收', () => {
     expect(out.rejected).toEqual([0])
     expect(out.rejections).toEqual([expect.objectContaining({ index: 0, kind: 'rejected', status: 400, code: 'INVALID_REQUEST' })])
     expect(tries.get('flaky')).toBe(2)
+  })
+
+  it('认证失败不按网关抖动重起，直接记录 auth', async () => {
+    let tries = 0
+    const run: RunOne = async (_round, t, _budget, hooks) => {
+      tries += 1
+      const at = Date.now()
+      hooks?.start?.(t, { childId: `auth-${tries}`, at })
+      return {
+        result: null,
+        started: true,
+        startedAt: at,
+        endedAt: Date.now(),
+        outcome: 'failed',
+        timedOut: false,
+        error: 'Authentication Fails (invalid api key)',
+        failure: { message: 'Authentication Fails (invalid api key)', code: 'AUTH', status: 401 },
+      }
+    }
+    const fan = pooledFanout(new SlotPool(() => 1), run, { retryMs: [1, 1] })
+    const out = await fan.run('format', [{ id: 'auth', label: 'auth', prompt: 'auth', schema: { type: 'object' } }])
+    expect(tries).toBe(1)
+    expect(out.rejections).toEqual([expect.objectContaining({ kind: 'auth', status: 401 })])
+    expect(out.errorRetries).toBeUndefined()
   })
 
   it('只给相关段：留提到这几个部位的段（段号照原样），别的段不给', () => {

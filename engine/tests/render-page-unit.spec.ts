@@ -11,6 +11,7 @@ import { concatGroups, type GroupLayout, sequenceGroup } from '../src/render/pag
 import { formatPageNumber, parsePairs, resolveFurniture, toRoman } from '../src/render/page/style.ts'
 import { cnNumber, enLabel, shiftAppendix, tocHeadings } from '../src/render/parts/plan.ts'
 import { dotCount, dotsFor, matchGenerated } from '../src/render/parts/toc.ts'
+import { shouldFallbackEnglishToc } from '../src/render/typeset.ts'
 
 import { BASE, baseTitle, HAS_BASE } from './helpers/base-profile.ts'
 describe('页码写法', () => {
@@ -86,6 +87,17 @@ describe('部分', () => {
     expect(tocHeadings(s, 2).map((x) => x.id)).toEqual(['a', 'a1'])
     const ack: Part = { kind: 'acknowledgements', id: 'k', footnotes: [], blocks: [h('k', 1, '致谢'), h('k1', 2, '小节')] }
     expect(tocHeadings(ack, 3).map((x) => x.id)).toEqual(['k'])
+  })
+
+  it('英文目录没有任何英文题名时按已有中文条目排，避免输出空目录', () => {
+    expect(shouldFallbackEnglishToc({
+      zh: [{ id: 'h1', level: 1, text: '一、绪论' }],
+      en: [{ id: 'h1', level: 1, text: '' }],
+    })).toBe(true)
+    expect(shouldFallbackEnglishToc({
+      zh: [{ id: 'h1', level: 1, text: '一、绪论' }],
+      en: [{ id: 'h1', level: 1, text: 'Introduction' }],
+    })).toBe(false)
   })
 })
 

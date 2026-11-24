@@ -19,7 +19,7 @@ import { checkSection, type Disagreement, disagreements, excerpt, idsInProblems,
 import { freshRound, roundText } from './rounds.ts'
 import { dropShadowedDefaults, fillMissing, geometryProblems, itemLine, layoutProblem, numberingRepair, profileDiff, relatedItems, repairGeometry, repairLayout, substituteMissingFonts, tidyFontNames, wordScriptSize } from './buildfix.ts'
 import { AREAS, areaOfPart, areaPrompt, areaSchema, type Conflict, conflictAsk, dedupeAsks, deriveCheck, type Flat, measureSample, mergeAndCheckWithDefaults, numberSpec, sampleItems, statsText, type Unsure, unsureAsk, wordingProblem } from './formatting.ts'
-import { applyCoverValues, coverForModel, coverState, mergeCoverFile, readCoverFile, titleCandidate } from './cover.ts'
+import { applyCoverValues, coverForModel, coverState, mergeCoverFile, readCoverFile, titleCandidate, titleFromFirstChapterHeading } from './cover.ts'
 import type { GroupId } from './groups.ts'
 import { ALL_PARTS, evidenceProblem, hasFormatTerm, mentionsPart, partEvidence, relevantParagraphs } from './evidence.ts'
 import { type DroppedItem, type Normalized, typesetKeyTable } from './normalize.ts'
@@ -398,7 +398,7 @@ export function splitOutcome(tasks: readonly FanoutTask[], out: FanoutOutcome): 
 }
 
 /** 拒收的报错原文，去掉 request_id（同一种拒收只记一条）。 */
-const rejectedWhy = (out: FanoutOutcome) => [...new Set((out.rejections ?? []).map((r) => `${r.kind === 'quota' ? '余额不足' : '拒收'}：${r.message.replace(/\s*\(request_id[^)]*\)/, '').slice(0, 80)}${r.status !== undefined ? `（${r.status}${r.code ? ` ${r.code}` : ''}）` : ''}`))]
+const rejectedWhy = (out: FanoutOutcome) => [...new Set((out.rejections ?? []).map((r) => `${r.kind === 'auth' ? '认证失败' : r.kind === 'quota' ? '余额不足' : '拒收'}：${r.message.replace(/\s*\(request_id[^)]*\)/, '').slice(0, 80)}${r.status !== undefined ? `（${r.status}${r.code ? ` ${r.code}` : ''}）` : ''}`))]
 
 async function noteFanout(w: Work, step: AgentStep, tasks: readonly FanoutTask[], out: FanoutOutcome, rework: boolean): Promise<void> {
   const s = splitOutcome(tasks, out)
@@ -1351,7 +1351,7 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
       const out = await fan.run('format', tasks, undefined, { priority: PRIORITY.format, until: deadline, budgetMs: PROBE_BUDGET_MS, signal: stop.signal })
       await noteFanout(w, 'format', tasks, out, false)
       for (const why of rejectedWhy(out)) if (!scan.why.includes(why)) scan.why.push(why)
-      if (out.rejections?.some((r) => r.kind === 'quota')) { scan.unknown.push(...queue.flat()); break }
+      if (out.rejections?.some((r) => r.kind === 'auth' || r.kind === 'quota')) { scan.unknown.push(...queue.flat()); break }
       const rej = new Set(out.rejected ?? [])
       const not = new Set(out.notStarted ?? [])
       scan.rejected += rej.size
@@ -1437,6 +1437,10 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
             rec.count += 1
             for (const why of rejectedWhy(out)) if (!rec.why.includes(why)) rec.why.push(why)
             log.problems.push([`第 ${attempt} 次请求被模型服务拒收（${rec.why[0] ?? '拒收'}）`])
+            if (out.rejections?.some((r) => r.kind === 'auth')) {
+              log.why = `模型服务认证失败（${rec.why[0] ?? 'API密钥无效或未配置'}），没有继续拆格式`
+              break
+            }
             if (out.rejections?.some((r) => r.kind === 'quota')) { log.why = '模型服务余额不足，没拆'; break }
             if (rejTries >= 2) {
               rec.onlyRejected = true
@@ -2707,6 +2711,10 @@ export async function buildPaper(w: Work, opts: { loop?: boolean; budgetMs?: num
         }
       }
       if (cand) doc.meta.title = cand
+    }
+    if (doc.meta.title === undefined && !rejectedTitle) {
+      const fallback = titleFromFirstChapterHeading(doc, (content) => e.inlineText(content as never))
+      if (fallback.title) doc.meta.title = fallback.title
     }
     await save(w, FILES.doc, doc)
     const msAssemble = Date.now() - tAsm

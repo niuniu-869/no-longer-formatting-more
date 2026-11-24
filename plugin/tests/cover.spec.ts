@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { applyCoverValues, COVER_FILE, coverForModel, coverState, dropTitleLabel, isFormCover, mergeCoverFile, type RawLike, readCoverFile, seenText, titleCandidate } from '../src/cover.ts'
+import { applyCoverValues, COVER_FILE, coverForModel, coverState, dropTitleLabel, isFormCover, mergeCoverFile, type RawLike, readCoverFile, seenText, titleCandidate, titleFromFirstChapterHeading } from '../src/cover.ts'
 import { type Engine, engine } from '../src/engine.ts'
 import { parseCoverValues } from '../src/index.ts'
 
@@ -125,6 +125,14 @@ describe('每栏的值和来处', () => {
     expect(titleCandidate('论文题目：城市社区研究（以某市为例）')).toBe('城市社区研究（以某市为例）')
     expect(titleCandidate('A Study of ESG and Firm Value')).toBe('A Study of ESG and Firm Value')
     expect(titleCandidate('2026 年高校财务共享研究')).toBe('2026 年高校财务共享研究')
+  })
+  it('封面元数据为空时，从正文首个明确一级标题补齐题目，但不把章节标题当论文题目', () => {
+    const text = (content: readonly { text?: string }[]) => content.map((x) => x.text ?? '').join('')
+    expect(titleFromFirstChapterHeading({ parts: [{ kind: 'chapter', blocks: [{ kind: 'heading', id: 'h1', level: 1, content: [{ t: 'text', text: '大语言模型用于经管实证研究中的文本标注：方法、案例与规范' }] }] }] }, text)).toEqual({
+      title: '大语言模型用于经管实证研究中的文本标注：方法、案例与规范',
+      block: 'h1',
+    })
+    expect(titleFromFirstChapterHeading({ parts: [{ kind: 'chapter', blocks: [{ kind: 'heading', id: 'h1', level: 1, label: '第一章', content: [{ t: 'text', text: '绪论' }] }] }] }, text)).toEqual({ title: '' })
   })
   it('原稿那一处的字：块或表格的格子，空白压成一个，太长截到 40 字', () => {
     expect(seenText(raw, 'b2')).toBe('作者姓名： 张三')
