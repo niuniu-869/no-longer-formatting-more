@@ -186,6 +186,7 @@ export function sameText(doc: Doc, items: readonly FlowItem[], al: AlignResult):
 /** PDF 里用到、却不在字体表里的字体（缺字时浏览器的系统补字），每种列出前几个字。 */
 export function strayFonts(pages: readonly PageLines[], fonts: FontTable): { font: string; text: string }[] {
   const families = Object.keys(fonts)
+  const hasEmojiFallback = Object.entries(fonts).some(([k, f]) => /emoji/i.test(k) || /emoji/i.test(f.regular))
   const configuredFaces = new Set<string>()
   for (const files of Object.values(fonts)) {
     for (const f of [files.regular, files.bold, files.italic, files.boldItalic]) {
@@ -198,7 +199,8 @@ export function strayFonts(pages: readonly PageLines[], fonts: FontTable): { fon
       }
     }
   }
-  const matchesConfigured = (pdfFont: string): boolean => {
+  const matchesConfigured = (pdfFont: string, runText: string): boolean => {
+    if (hasEmojiFallback && pdfFont === 'Unnamed-T3' && [...runText].every((ch) => (ch.codePointAt(0) ?? 0) >= 0x2000)) return true
     if (families.some((f) => matchesFont(pdfFont, f))) return true
     if (!configuredFaces.size) return false
     const n = baseFontName(pdfFont).replace(/[\s_-]+/g, '').toLowerCase()
@@ -212,7 +214,7 @@ export function strayFonts(pages: readonly PageLines[], fonts: FontTable): { fon
   for (const p of pages)
     for (const l of p.lines)
       for (const r of l.runs) {
-        if (r.space || matchesConfigured(r.font)) continue
+        if (r.space || matchesConfigured(r.font, r.text)) continue
         const t = out.get(r.font) ?? ''
         if (t.length < 20) out.set(r.font, t + r.text)
       }

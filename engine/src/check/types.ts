@@ -71,6 +71,7 @@ export interface PageIssue {
     | 'blank-page'
     | 'duplicate-declaration'
     | 'part-order'
+    | 'run-in-heading'
   part: string
   prop: string
   pages: number[]

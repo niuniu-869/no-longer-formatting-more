@@ -534,7 +534,9 @@ describe.skipIf(!FONTS)('3、4 和循环（要 NLFM_FONTS）', () => {
     const f = loopFanout('.p-body { color: #0000ff !important; }\n', '.p-body { font-size: 30pt !important; line-height: 40pt !important; }\n')
     const w = work('loop-isolate', 'auto', f.fanout)
     f.bind(w)
-    await prepare(w, { path: DOCX, name: '合成样例论文.docx' }, { profile: BASE_ID })
+    // 该用例要求第 1 轮至少派发 2 个部位分别写入好/坏两份样式：无本机基线档案时选用随包的非通用规范档案（generic-cn 全为 default 项且双面空白页修复后仅剩单部位不符）
+    const isolateProfileId = HAS_BASE ? BASE_ID : (Object.keys(e.BUILTIN_PROFILES).find((k) => k !== 'generic-cn') ?? BASE_ID)
+    await prepare(w, { path: DOCX, name: '合成样例论文.docx' }, { profile: isolateProfileId })
     const r = await typesetLoop(w) as { finalRound: number; rounds: { round: number; typeset: { accepted: boolean; why?: string } }[] }
     expect(r.finalRound).toBe(2)
     expect(r.rounds[1]!.typeset.accepted).toBe(true)

@@ -127,6 +127,8 @@ export type Check =
   | { metric: 'starts-page'; of: PartName; target: 'odd' | 'any' }
   /** 文字形式：每一处这一部位的文字都要匹配正则（如编号格式）。 */
   | { metric: 'text'; of: PartName; pattern: string }
+  /** 图表附属部位相对主体或同伴部位的上下顺序（如表题在表上方、图注在图题下方）。 */
+  | { metric: 'order'; of: PartName; relation: 'above' | 'below'; anchor: PartName }
   /**
    * 不量：这一项看得出是什么，但量法和它说的对不上（档案作者写明不查的）。why 写原因，结果记“没量”。
    * 没写 check 的项检查时会按部位和属性推一个默认量法（check/defaults.ts），要它不量就写这一条。
@@ -224,6 +226,7 @@ const CheckSchema: z.ZodType<Check> = z.discriminatedUnion('metric', [
   z.object({ metric: z.literal('paper'), target: z.object({ width: num, height: num }), tol: num }),
   z.object({ metric: z.literal('starts-page'), of: PartSchema, target: z.enum(['odd', 'any']) }),
   z.object({ metric: z.literal('text'), of: PartSchema, pattern: z.string().min(1) }),
+  z.object({ metric: z.literal('order'), of: PartSchema, relation: z.enum(['above', 'below']), anchor: PartSchema }),
   z.object({ metric: z.literal('none'), why: z.string().min(1) }),
 ])
 const ItemSchema: z.ZodType<FormatItem> = z.object({

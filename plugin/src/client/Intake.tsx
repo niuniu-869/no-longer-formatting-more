@@ -66,7 +66,7 @@ export const sizeText = (bytes: number): string =>
 const extTag = (name: string): string => (/\.([^.]+)$/.exec(name)?.[1] ?? '').slice(0, 4).toUpperCase()
 
 /** 交件区本身（无状态，方便测试）。 */
-export function IntakeView({ mode, draft, profiles, profilesError, errors, busy, error, preflightBlock, on, onOpenSettings, onUseAlternativeRoute }: {
+export function IntakeView({ mode, draft, profiles, profilesError, errors, busy, error, preflightBlock, on, onOpenSettings, onUseAlternativeRoute, onSkipPreflight }: {
   mode: Mode
   draft: Draft
   /** 内置的学校；还没取到是 undefined。 */
@@ -76,11 +76,12 @@ export function IntakeView({ mode, draft, profiles, profilesError, errors, busy,
   /** 在上传、在发：一句进度。 */
   busy?: string
   error?: string
-  /** 开排前模型连通性预检拦截信息（不可用时直接在交件区提供打开模型设置 / 一键切已登录账号按钮）。 */
+  /** 开排前模型连通性预检拦截信息（不可用时直接在交件区提供打开模型设置 / 一键切已登录账号 / 超时直通按钮）。 */
   preflightBlock?: ModelPreflightResult
   on: IntakeHandlers
   onOpenSettings?: () => void
   onUseAlternativeRoute?: (route: { provider: string; model: string }) => void
+  onSkipPreflight?: () => void
 }) {
   const dupError = duplicateIntakeProblem(draft)
   const missing = missingFor(mode, draft)
@@ -187,8 +188,19 @@ export function IntakeView({ mode, draft, profiles, profilesError, errors, busy,
       {error && (
         <div role="alert" className={css.preflightAlert} data-nlfm-intake-error="">
           <p className={css.error}>{error}</p>
-          {(preflightBlock || /密钥|模型|登录|额度/.test(error)) && (onOpenSettings || (preflightBlock?.alternativeRoute && onUseAlternativeRoute)) && (
+          {(preflightBlock || /密钥|模型|登录|额度/.test(error)) && (onOpenSettings || (preflightBlock?.alternativeRoute && onUseAlternativeRoute) || (preflightBlock?.code === 'TIMEOUT' && onSkipPreflight)) && (
             <div className={css.preflightActs}>
+              {preflightBlock?.code === 'TIMEOUT' && onSkipPreflight && (
+                <button
+                  type="button"
+                  className={css.retryBtn}
+                  disabled={!!busy}
+                  data-nlfm-intake-skip-preflight=""
+                  onClick={onSkipPreflight}
+                >
+                  模型较慢，跳过检测直接开始
+                </button>
+              )}
               {preflightBlock?.alternativeRoute && onUseAlternativeRoute && (
                 <button
                   type="button"
@@ -523,7 +535,8 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
       const next = { ...draft }
       delete next[which]
       setDraft(next)
-      setErrors((e) => ({ ...e, [which === 'paper' ? 'paper' : 'format']: undefined }))
+      // 跨槽重复校验报错可能挂在另一槽（如删论文后，格式要求槽上的“已放在论文里”报错应同步清掉）
+      setErrors({})
     },
     setKind(from, to) {
       setDraft((d) => flipFormatRole(d, from, to))
@@ -546,7 +559,9 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
     },
   }
 
-  async function begin(adoptRoute?: { provider: string; model: string }): Promise<void> {
+  const startSeqRef = useRef(0)
+
+  async function begin(opts?: { adoptRoute?: { provider: string; model: string }; skipPreflight?: boolean }): Promise<void> {
     if (missingFor(mode, draft) || busy) return
     const uploader = fileUpload()
     const svc = sessions()
@@ -554,17 +569,26 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
       setError('现在交不了文件（上传服务未就绪），请刷新页面再试；也可以把文件作为附件直接发给排版员')
       return
     }
+    const seq = ++startSeqRef.current
     setError('')
     setPreflightBlock(undefined)
     try {
       await ensurePreset?.(mode)
-      setBusy('正在检测模型连接…')
-      const pre = await checkModelPreflight(sessionId, adoptRoute ? { adoptRoute } : {})
-      if (!pre.ok) {
-        setBusy(undefined)
-        setPreflightBlock(pre)
-        setError(pre.error ?? '当前模型不可用，请先在「设置 → 模型」配置有效密钥或登录DeepSeek账号后再点开始。')
-        return
+      if (startSeqRef.current !== seq) return
+      if (!opts?.skipPreflight) {
+        setBusy('正在检测模型连接…')
+        const pre = await checkModelPreflight(sessionId, opts?.adoptRoute ? { adoptRoute: opts.adoptRoute } : {})
+        if (startSeqRef.current !== seq) return
+        if (!pre.ok) {
+          setBusy(undefined)
+          setPreflightBlock(pre)
+          setError(
+            pre.code === 'TIMEOUT'
+              ? (pre.error ?? '模型响应偏慢（可能正在深度思考中）。若确认模型配置正常，可直接跳过检测开始排版。')
+              : (pre.error ?? '当前模型不可用，请先在「设置 → 模型」配置有效密钥或登录DeepSeek账号后再点开始。'),
+          )
+          return
+        }
       }
       const up = async (f: File & Picked, what: string): Promise<UploadedRef> => {
         setBusy(`正在上传${what}《${f.name}》…`)
@@ -638,7 +662,10 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
           triggerHostOpenSettings(typeof document !== 'undefined' ? document : undefined, { preferModels: true })
         }}
         onUseAlternativeRoute={(route) => {
-          void begin(route)
+          void begin({ adoptRoute: route })
+        }}
+        onSkipPreflight={() => {
+          void begin({ skipPreflight: true })
         }}
       />
       <UpdateBar />

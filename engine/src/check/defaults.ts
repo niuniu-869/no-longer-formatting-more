@@ -9,6 +9,7 @@
 //     例外是 slot 为 title 的（摘要、目录、参考文献、致谢、附录这类部分的标题）：标题行认得出，量这一部分的标题。
 //   - 量法和这一项说的不是一回事的：表格里各格的对齐、表头加粗、公式的对齐缩进行距、左对齐又带缩进的段落。
 
+import { parseRelativePlacement } from '../placement.ts'
 import { ALIGNS, type Align, type Check, type FormatItem, findItem, itemIndentPt, itemPt, itemSizePt, type Profile } from '../profile.ts'
 import { PAPER } from '../units.ts'
 
@@ -64,6 +65,8 @@ function partSize(profile: Profile, it: FormatItem): number | undefined {
 /** 一条格式项用什么量法：档案里写了用档案的；没写按部位和属性推；推不出写原因。 */
 export function resolveCheck(it: FormatItem, profile: Profile): ResolvedCheck {
   if (it.check?.metric === 'none') return { from: 'explicit', why: it.check.why }
+  if (it.check?.metric === 'align' && it.check.target === 'left' && !it.check.title && hasIndent(profile, it))
+    return none('左对齐又写了首行缩进（或悬挂缩进）：按版心左沿量会把缩进当成没对齐，不量（缩进另有一项）')
   if (it.check) return { from: 'explicit', check: it.check }
   const of = it.part
   const prop = it.prop
@@ -137,8 +140,20 @@ export function resolveCheck(it: FormatItem, profile: Profile): ResolvedCheck {
       if (len === undefined) return none('行距写成倍数，不知道这种字体一倍是多少磅，换不成磅')
       // 目录条目一条一行，条目之间的距离就是行距；别的部位只量同一段里折行的行距（段落之间的距离档案没写时各家排法不一）
       return dflt({ metric: 'pitch', of, target: len, tol: DEFAULT_TOL, ...(of === '目录' || of === '英文目录' ? {} : { within: true as const }), ...t })
-    case '位置':
-      return len === undefined ? none('位置写的是文字说明，不是距离，要人看') : dflt({ metric: 'position', of, target: len, tol: DEFAULT_TOL, ...t })
+    case '位置': {
+      if (len !== undefined) return dflt({ metric: 'position', of, target: len, tol: DEFAULT_TOL, ...t })
+      if (!title && (of === '表题' || of === '表注' || of === '图题' || of === '图注')) {
+        let figureCaptionAbove: boolean | undefined
+        if (of === '图注') {
+          const fcap = findItem(profile, '图题', '位置')
+          const parsedCap = fcap ? parseRelativePlacement('图题', fcap.value, fcap.say) : undefined
+          figureCaptionAbove = parsedCap?.relation === 'above' && parsedCap.anchor === '图'
+        }
+        const parsed = parseRelativePlacement(of, it.value, it.say, { figureCaptionAbove })
+        if (parsed) return dflt({ metric: 'order', of, relation: parsed.relation, anchor: parsed.anchor })
+      }
+      return none('位置写的是文字说明，不是距离，要人看')
+    }
     case '下边距':
       if (of === '脚注' && len !== undefined) return dflt({ metric: 'last-baseline', of, target: len, tol: DEFAULT_TOL })
       return none(`“${of}”的下边距检查器没有量法`)

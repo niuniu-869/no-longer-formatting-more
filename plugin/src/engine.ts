@@ -16,8 +16,8 @@ import { resolveFontsDirSync } from './fonts.ts'
 
 export type Engine = typeof EngineModule
 export type {
-  CheckReport, CheckResult, DiscoveredFontDetail, DiscoveredFonts, DiscoverFontsOptions, Doc, FlowEntry, FontInspection, FontSlot, FontTable, FormatItem, LabelResult, PageIssue, PageLines, Part as DocPart, Pending,
-  Profile, ProfileProblem, RawBlock, Role, TypesetResult,
+  CheckReport, CheckResult, CitationStyleAnalysis, ConvertCitationsResult, DiscoveredFontDetail, DiscoveredFonts, DiscoverFontsOptions, Doc, FlowEntry, FontInspection, FontSlot, FontTable, FormatItem, LabelResult, ManuscriptQuickFixDetection, ManuscriptQuickFixPatch, NumberingChange, NumberingMixDetection, PageIssue, PageLines, Part as DocPart, Pending,
+  Profile, ProfileProblem, RawBlock, RelativePlacement, Role, RunInCluster, RunInDetection, RunInHit, TypesetResult, UnifyNumberingResult,
 } from '../../engine/src/index.ts'
 export {
   ensureSessionFonts, FONTS_STATUS_FILE, fontsCachePath, readFontsCache, readSessionFontWarnings, resolveFontsDirSync, type EnsureSessionFontsOptions, type FontsCacheRecord, type SessionFontsResult, writeFontsCache,

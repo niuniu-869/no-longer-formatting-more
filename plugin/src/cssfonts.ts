@@ -194,14 +194,27 @@ function sanitizeDeclValueUnits(propLower: string, valRaw: string, fixes: string
   return { drop, value: out }
 }
 
+/** 修复手写或模型生成 CSS 中声明末尾漏写分号导致下一行 font-size/text-align 被浏览器整条丢弃的问题。 */
+function repairMissingSemicolons(css: string): { text: string; fixed: boolean } {
+  const next = css.replace(
+    /((?:^|[{\n;])[ \t]*(?:--[\w-]+|-?[a-zA-Z][\w-]*)[ \t]*:[ \t]*[^\n;{}]+?)(?=[ \t]*\r?\n[ \t]*(?:--[\w-]+|-?[a-zA-Z][\w-]*)[ \t]*:)/g,
+    (m) => (/[,\\(]$/.test(m.trimEnd()) ? m : `${m};`),
+  )
+  return { text: next, fixed: next !== css }
+}
+
 /**
  * 10 倍缩放排版引擎（1px = 0.1pt）中自定义 CSS 的单位换算与微缩字号防护（G-04）：
+ * - 修复声明末尾漏写分号导致的属性吞并；
  * - 将声明值（排除选择器、注释、字符串、url()）里的 pt / mm / cm 换算为 10x px；
  * - 对 font-size < 50px（成品 < 5pt）：[5, 48]px 按网页 1x 误写换算为 * 10 px，其余异常微缩声明直接移除。
  */
-export function sanitizeCustomCssUnits(css: string): { text: string; fixes: string[] } {
+export function sanitizeCustomCssUnits(rawCss: string): { text: string; fixes: string[] } {
   const fixes: string[] = []
-  if (!css) return { text: css, fixes }
+  if (!rawCss) return { text: rawCss, fixes }
+  const repaired = repairMissingSemicolons(rawCss)
+  if (repaired.fixed) fixes.push('补齐自定义CSS声明末尾漏写的分号')
+  const css = repaired.text
   let out = ''
   let i = 0
   let braceDepth = 0
@@ -284,5 +297,26 @@ export function sanitizeCustomCssUnits(css: string): { text: string; fixes: stri
       out += stmt + term
     }
   }
+  return { text: out, fixes: [...new Set(fixes)] }
+}
+
+/**
+ * 固定页 HTML（format/pages/*.html）同样在 10 倍缩放画布（1px = 0.1pt）中渲染后整体缩回 1/10：
+ * 将 <style> 块和内联 style="" 属性中的 pt / mm / cm 及 5–48px 网页字号换算为 10x px，避免渲染成 1/10 微缩蚂蚁字。
+ */
+export function sanitizeCustomHtmlUnits(html: string): { text: string; fixes: string[] } {
+  const fixes: string[] = []
+  if (!html) return { text: html, fixes }
+  let out = html.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (_w, open: string, body: string, close: string) => {
+    const r = sanitizeCustomCssUnits(body)
+    fixes.push(...r.fixes)
+    return `${open}${r.text}${close}`
+  })
+  out = out.replace(/(\sstyle\s*=\s*)(["'])([\s\S]*?)\2/gi, (_w, attr: string, q: string, body: string) => {
+    const wrapped = sanitizeCustomCssUnits(`x{${body}}`)
+    fixes.push(...wrapped.fixes)
+    const inner = /^x\{([\s\S]*)\}$/.exec(wrapped.text)?.[1] ?? body
+    return `${attr}${q}${inner}${q}`
+  })
   return { text: out, fixes: [...new Set(fixes)] }
 }

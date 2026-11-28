@@ -249,7 +249,8 @@ describe('查（合成版面）', () => {
 
   it.skipIf(!HAS_BASE)(baseTitle('没量的项都写了原因：档案没写量法的，和这份版面里没有的部位'), () => {
     for (const r of report.items) if (r.status === 'unmeasured') expect(r.why, r.id).toBeTruthy()
-    for (const it of BASE.items) if (!it.check) expect(byId.get(it.id)!.status, it.id).toBe('unmeasured')
+    expect(byId.get('tcap.position')).toMatchObject({ status: 'pass', checkFrom: 'default', measured: '在表上方' })
+    for (const it of BASE.items) if (!it.check && byId.get(it.id)!.checkFrom !== 'default') expect(byId.get(it.id)!.status, it.id).toBe('unmeasured')
     // 参考文献、目录、图这些部位合成版面里没有
     for (const it of BASE.items) if (it.check && !PRESENT.has(it.part) && !('of' in it.check && PRESENT.has(it.check.of))) expect(byId.get(it.id)!.status, it.id).toBe('unmeasured')
   })

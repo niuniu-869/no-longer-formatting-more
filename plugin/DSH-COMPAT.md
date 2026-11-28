@@ -23,7 +23,7 @@ dsh plugin --profile <你的profile> add "$PWD/plugin/dsh-plugin-no-longer-forma
   2. 当前进程工作目录下的`engine/src/index.ts`；
   3. 插件包所在上层目录旁边的`engine/src/index.ts`。
 - **本机字体自动查找与缓存**：未设置环境变量`NLFM_FONTS`时，插件先自动扫描跨平台系统字体目录、历史缓存及当前工作目录；若核心5项字体（宋体、黑体、楷体、仿宋、`Times New Roman`）缺失或仅有开源兼容替代，则自动派发1个限时60秒的只读`find-fonts`子Agent检索本机字库，返回路径逐一经二进制OpenType `name`表验真后写入`<DSH_HOME>/nlfm-fonts-cache.json`（权限`0600`，也可由`NLFM_FONTS_CACHE`指定路径），并物化到会话目录`<cwd>/.nlfm/<session>/auto-fonts`供引擎与子Agent调用。也可设`NLFM_FONTS`显式指定字体目录；浏览器可执行文件路径可通过`NLFM_CHROME`显式指定。
-- **会话预览文件与左右两页范文对照**：宿主端`GET /api/nlfm/file`路由除安全提供会话内的`out.pdf`、`out.docx`、`input.pdf`外，还支持读取会话内的范文`sample.pdf`（解析`format-src/sample.pdf`或`sample.pdf`，严格校验真实路径并拒绝符号链接与路径穿越），供右侧工作台裁切垫在`单页 / 范文对照 / 双页并排`三种视图间实时切换核对。
+- **会话预览文件与左右两页范文对照**：宿主端`GET /api/nlfm/file`路由除安全提供会话内的`out.pdf`、`out.docx`、`input.pdf`外，还支持读取会话内的范文`sample.pdf`（解析`format-src/sample.pdf`或`sample.pdf`，严格校验真实路径并拒绝符号链接与路径穿越），供右侧工作台裁切垫在`单页 / 范文对照 / 双页并排`三种视图间实时切换核对；另提供`POST /api/nlfm/quick-fix`保存面板上的英文题目/摘要补录、中文关键词精简与非正式符号清理指令。
 
 ## 三种功能对应三个Agent Preset
 

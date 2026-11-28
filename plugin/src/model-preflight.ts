@@ -55,7 +55,7 @@ interface ProbeOutcome {
 
 const PROBE_SUCCESS_TTL_MS = 30_000
 const CATALOG_TTL_MS = 10_000
-const DEFAULT_PROBE_TIMEOUT_MS = 10_000
+const DEFAULT_PROBE_TIMEOUT_MS = 25_000
 
 const probeSuccessCache = new Map<string, number>()
 let cachedCatalog: { at: number; ctxRef: WeakRef<object>; value: ProviderCatalogSnapshot } | undefined

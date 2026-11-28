@@ -250,13 +250,45 @@ export function labelBlocks(raw: readonly RawBlock[]): LabelResult {
   }
   const bodySize = [...sizeVotes.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]
 
-  const feats: Feat[] = raw.map((b) => {
+  // Markdown / Pandoc 常见层级偏移：全文仅在开头用唯一一个 H1 写论文题目，而摘要、各章、参考文献、附录统一用 H2 起（节用 H3、目用 H4）
+  const rawLevels = raw.map((b) => styleLevel(b))
+  const h1Indices = rawLevels.flatMap((lv, idx) => (lv === 1 ? [idx] : []))
+  const h2Count = rawLevels.filter((lv) => lv === 2).length
+  const docTitleIdx = (() => {
+    if (h1Indices.length !== 1 || h2Count < 2) return -1
+    const idx = h1Indices[0]!
+    if (idx > 6) return -1
+    const b = raw[idx]!
+    const text = inlineText(b.content)
+    const t = normText(text)
+    const core = stripNotes(t)
+    const disp = ((b.clues.numbering ? `${b.clues.numbering} ` : '') + text).trimStart()
+    if (!t || t.length > 80) return -1
+    if (CHAPTER.test(disp) || APPENDIX_H.test(disp) || D1.test(disp) || D2.test(disp) || CN_ENUM.test(disp) || /^\d{1,2}[.．、]/.test(disp)) return -1
+    if (ANCHORS.some(([re]) => re.test(core)) || partTitleOf(core) || declarationOf(t)) return -1
+    for (let j = 0; j < idx; j++) {
+      const prevT = normText(inlineText(raw[j]!.content))
+      const prevCore = stripNotes(prevT)
+      if (ANCHORS.some(([re]) => re.test(prevCore)) || partTitleOf(prevCore) || declarationOf(prevT)) return -1
+    }
+    return idx
+  })()
+  const outlineShift = docTitleIdx >= 0 ? -1 : 0
+
+  const feats: Feat[] = raw.map((b, idx) => {
     const text = inlineText(b.content)
     const t = normText(text)
     const core = stripNotes(t)
     const disp = ((b.clues.numbering ? `${b.clues.numbering} ` : '') + text).trimStart()
     dispOf.set(b.id, disp)
     const big = !!(b.clues.size && bodySize && b.clues.size > bodySize + 0.4)
+    const rawLv = rawLevels[idx]
+    const shiftedLv =
+      idx === docTitleIdx
+        ? undefined
+        : rawLv !== undefined && idx > docTitleIdx && outlineShift < 0
+          ? Math.max(1, rawLv + outlineShift)
+          : rawLv
     return {
       b,
       text,
@@ -265,7 +297,7 @@ export function labelBlocks(raw: readonly RawBlock[]): LabelResult {
       len: t.length,
       disp,
       style: b.clues.style ?? '',
-      styleLevel: styleLevel(b),
+      styleLevel: shiftedLv,
       emph: !!b.clues.bold || big || b.clues.align === 'center',
       titleLike: t.length > 0 && t.length <= 40 && !SENT_END.test(t) && !LEAD_END.test(t),
     }
@@ -343,9 +375,11 @@ export function labelBlocks(raw: readonly RawBlock[]): LabelResult {
   let zone: Zone = 'cover'
   let appendixSeen = false
   let zoneBody = 0 // 当前部分里已有几段正文
+  let abstractKeywordsSeen = false
   const enter = (z: Zone) => {
     zone = z
     zoneBody = 0
+    abstractKeywordsSeen = false
   }
 
   /** 正文里的标题。返回 true 表示已经处理（有把握或待定）。 */
@@ -533,11 +567,28 @@ export function labelBlocks(raw: readonly RawBlock[]): LabelResult {
     }
     // 4. 关键词
     const lead = f.text.trimStart()
-    if (KW_ZH.test(lead)) return set(id, 'keywords', '以“关键词”开头')
-    if (KW_EN.test(lead)) return set(id, 'keywords-en', '以“Key words”开头')
+    if (KW_ZH.test(lead)) {
+      if (zone === 'abstract-zh' || zone === 'abstract-en') abstractKeywordsSeen = true
+      return set(id, 'keywords', '以“关键词”开头')
+    }
+    if (KW_EN.test(lead)) {
+      if (zone === 'abstract-zh' || zone === 'abstract-en') abstractKeywordsSeen = true
+      return set(id, 'keywords-en', '以“Key words”开头')
+    }
+
+    // 文档开头唯一的 H1 大标题（后续用 H2 起章）：即使后面无封面直接进正文，这一行也按论文题目归封面，不当第一章
+    if (k === docTitleIdx) {
+      return set(id, 'cover', '文档开头唯一的 1 级标题样式，按论文题目归封面')
+    }
 
     // 一级标题（不是部分的标题）：不在附录里时就是新的一章，不管前面在哪个部分
-    if (zone !== 'chapter' && zone !== 'appendix' && f.titleLike && (f.styleLevel === 1 || (strongLevel(f.disp, decimal) === 1 && f.emph && !APPENDIX_H.test(f.disp)))) {
+    const decimalDotChap = decimal && /^\d{1,2}[.．]\s*\S/.test(f.disp) && !D2.test(f.disp) && f.emph
+    if (
+      zone !== 'chapter' &&
+      zone !== 'appendix' &&
+      f.titleLike &&
+      (f.styleLevel === 1 || ((strongLevel(f.disp, decimal) === 1 || decimalDotChap) && f.emph && !APPENDIX_H.test(f.disp)))
+    ) {
       enter('chapter')
       return chapterBlock(f)
     }
@@ -574,6 +625,17 @@ export function labelBlocks(raw: readonly RawBlock[]): LabelResult {
         return chapterBlock(f)
       case 'abstract-zh':
       case 'abstract-en':
+        if (
+          f.titleLike &&
+          (f.styleLevel !== undefined ||
+            (f.emph && (strongLevel(f.disp, decimal) !== undefined || CN_ENUM.test(f.disp) || /^\d{1,2}[.．、]\s*\S/.test(f.disp))))
+        ) {
+          enter('chapter')
+          return chapterBlock(f)
+        }
+        if (abstractKeywordsSeen) {
+          return hold(id, f.titleLike && (f.styleLevel || f.emph) ? ['heading1', 'heading2', 'body'] : ['body'], '关键词之后的一段，摘要通常在关键词处结束')
+        }
         if (zoneBody === 0 && f.titleLike && f.emph) return hold(id, ['body'], '摘要页上、正文前面的一行短标题（多半是论文题目）')
         zoneBody++
         return set(id, 'body', '摘要的正文')

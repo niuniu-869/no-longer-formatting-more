@@ -23,9 +23,12 @@ import { applyProfileNumbering } from '../render/numbering.ts'
 import { applyRefContainerItalics } from '../render/ref-italic.ts'
 import { DECL_NAME, type Declaration, type DeclKey, declarationsFromDoc, declKeysInText, declOrder, declTemplate, declTitle, hasDeclLayout } from '../render/parts/declaration.ts'
 import { enLabel, GROUP_OF, orderParts, partTitle, resolveOrder, shiftAppendix, tocHeadings } from '../render/parts/plan.ts'
+import { HEADING_PART, stripWholeHeadingItalic } from '../render/flow.ts'
 import { stripLeadingParagraphWhitespace } from '../render/blocks/paragraph.ts'
 import { HEADER_POS, type HeaderContent, type PageGroup, presentOn } from '../render/page/style.ts'
 import { fillTemplate, formRows, resolvePlaceholders } from '../render/parts/form.ts'
+import { splitEquationLabel } from '../render/blocks/equation.ts'
+import { resolveEquationOmml } from './omml.ts'
 import { round2 } from './spacing.ts'
 import { FONT_ALIASES, type PageGeometry, planWord, SID, stylesXml, type WordPlan } from './styles.ts'
 import { writeZip, type ZipFile } from './zip.ts'
@@ -88,7 +91,8 @@ export interface ExportResult {
 
 const W_NS =
   'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ' +
-  'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"'
+  'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ' +
+  'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
 const DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 const CT = 'application/vnd.openxmlformats-officedocument.wordprocessingml'
@@ -259,7 +263,8 @@ class Writer {
 
   private headingText(h: Heading): { label: string; body: string } {
     const sep = this.plan.headingSep[h.level - 1] ?? '　'
-    return { label: h.label ? h.label + sep : '', body: this.runs(h.content) }
+    const keepItalic = findItem(this.plan.reader.profile, HEADING_PART[h.level], '斜体')?.value === true
+    return { label: h.label ? h.label + sep : '', body: this.runs(stripWholeHeadingItalic(h.content, keepItalic)) }
   }
 
   heading(h: Heading, style: string) {
@@ -311,8 +316,9 @@ class Writer {
     let skippedToc = 0
     let outside = 0
     if (!title && (p.kind === 'toc' || p.kind === 'toc-en')) {
-      // 文档里的目录没有标题：用档案写的标题（生成的字）
-      const t = p.kind === 'toc' ? this.plan.toc.title : this.plan.toc.titleEn
+      // 文档里的目录没有标题：用档案写的标题（生成的字），描述性条款回退标准标题名
+      const rawT = p.kind === 'toc' ? this.plan.toc.title : this.plan.toc.titleEn
+      const t = rawT && rawT.trim().length <= 16 && !/[的及与和页码章节示明至少]/.test(rawT) ? rawT.trim() : p.kind === 'toc' ? '目录' : 'Contents'
       if (t) {
         this.p(p.kind === 'toc' ? SID.tocTitle : SID.tocTitleEn, this.textRun(t))
         this.generated.push({ where: p.kind === 'toc' ? '目录' : '英文目录', text: t })
@@ -382,13 +388,35 @@ class Writer {
         break
       case 'equation': {
         this.counts.equations++
-        let body = this.runs(b.content)
-        if (!inlineText(b.content).trim() && (b.math.tex || b.math.mathml)) {
+        const { label, rest } = splitEquationLabel(b.content)
+        const omml = resolveEquationOmml(b.math)
+        const eqLeft = this.plan.equationAlign === 'left'
+        if (omml) {
+          if (label) {
+            const pPr = '<w:jc w:val="left"/>'
+            const tab = '<w:r><w:tab/></w:r>'
+            const body = eqLeft ? `${omml}${tab}${this.textRun(label)}` : `${tab}${omml}${tab}${this.textRun(label)}`
+            this.p(SID.equation, body, pPr)
+          } else if (eqLeft) {
+            this.p(SID.equation, omml)
+          } else {
+            this.p(SID.equation, `<m:oMathPara>${omml}</m:oMathPara>`)
+          }
+          break
+        }
+        let body = this.runs(rest)
+        if (!inlineText(rest).trim() && (b.math.tex || b.math.mathml)) {
           body = this.textRun(b.math.tex ?? b.math.mathml ?? '')
           this.warn(`公式 ${b.id} 没有文字形式，写的是${b.math.tex ? ' TeX ' : ' MathML '}源码（不算正文文字，文字核对时会多出来）`)
         }
-        this.p(SID.equation, body)
-        this.warn('公式按文字写入，没有转成 Word 公式对象（这一批不做）')
+        if (label) {
+          const pPr = '<w:jc w:val="left"/>'
+          const tab = '<w:r><w:tab/></w:r>'
+          this.p(SID.equation, eqLeft ? `${body}${tab}${this.textRun(label)}` : `${tab}${body}${tab}${this.textRun(label)}`, pPr)
+        } else {
+          this.p(SID.equation, body)
+        }
+        this.warn('部分公式未含可转换的公式源，按普通文字写入')
         break
       }
       case 'table':
@@ -457,34 +485,50 @@ class Writer {
       })
       return `<w:tr><w:trPr>${trPr}</w:trPr>${cells.join('')}</w:tr>`
     })
+    const bdr = (side: string, w: number) => `<w:${side} w:val="single" w:sz="${Math.max(2, Math.round(w * 8))}" w:space="0" w:color="000000"/>`
+    const explicitBorders =
+      `<w:tblBorders>${bdr('top', this.plan.tableTopRule)}<w:left w:val="nil"/>${bdr('bottom', this.plan.tableBottomRule)}<w:right w:val="nil"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/></w:tblBorders>`
     return (
       `<w:tbl><w:tblPr><w:tblStyle w:val="${SID.threeLine}"/><w:tblW w:w="5000" w:type="pct"/><w:jc w:val="center"/><w:tblLayout w:type="fixed"/>` +
-      '<w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="1" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/></w:tblPr>' +
+      `${explicitBorders}<w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="1" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/></w:tblPr>` +
       `<w:tblGrid>${widths.map((w) => `<w:gridCol w:w="${tw(w)}"/>`).join('')}</w:tblGrid>${rows.join('')}</w:tbl>`
     )
   }
 
-  /** 列宽：Doc 给了就按比例分版心宽；没给按各列最长的格子估（中文一个字、西文半个字，至少两个字）。 */
+  /** 列宽：Doc 给了就按比例分版心宽；没给按各列最长的格子估（中文一个字、西文 0.58 字，短数值/单位列优先保护防折行）。 */
   private columnWidths(t: Table, ncols: number): number[] {
     const total = this.plan.textWidth
     let w = t.widths && t.widths.length === ncols && t.widths.some((x) => x > 0) ? t.widths.map((x) => Math.max(0, x)) : undefined
-    if (!w) {
-      w = new Array<number>(ncols).fill(2)
-      for (const row of t.rows) {
-        let col = 0
-        for (const c of row) {
-          const span = c.colspan ?? 1
-          if (span === 1 && col < ncols) {
-            const lines = inlineText(c.content).split('\n')
-            const ems = Math.max(...lines.map((s) => [...s].reduce((a, ch) => a + (/[\u0000-ɏ]/.test(ch) ? 0.5 : 1), 0)))
-            w[col] = Math.max(w[col]!, ems)
-          }
-          col += span
+    if (w) {
+      const sum = w.reduce((a, x) => a + x, 0)
+      return w.map((x) => (x / sum) * total)
+    }
+    const cellSize = this.plan.styles.find((s) => s.id === SID.tableText)?.look?.size ?? 10.5
+    const cellPad = (0.19 * 72) / 2.54
+    const need = new Array<number>(ncols).fill(2 * cellSize + 2 * cellPad)
+    for (const row of t.rows) {
+      let col = 0
+      for (const c of row) {
+        const span = c.colspan ?? 1
+        if (span === 1 && col < ncols) {
+          const lines = inlineText(c.content).split('\n')
+          const ems = Math.max(...lines.map((s) => [...s].reduce((a, ch) => a + (/[\u0000-\u024f]/.test(ch) ? 0.58 : 1), 0)))
+          need[col] = Math.max(need[col]!, ems * cellSize + 2 * cellPad + 1.5)
         }
+        col += span
       }
     }
-    const sum = w.reduce((a, x) => a + x, 0)
-    return w.map((x) => (x / sum) * total)
+    const sum = need.reduce((a, x) => a + x, 0)
+    if (sum <= total || !(sum > 0)) return need.map((x) => (x / (sum || 1)) * total)
+    const fair = total / ncols
+    const shortCap = Math.min(total * 0.28, fair * 1.35)
+    const short = need.map((x) => x <= shortCap)
+    const shortSum = need.reduce((a, x, i) => a + (short[i] ? x : 0), 0)
+    const useShort = shortSum <= total * 0.75 ? short : need.map((x) => x <= fair)
+    const rest = total - need.reduce((a, x, i) => a + (useShort[i] ? x : 0), 0)
+    const long = need.reduce((a, x, i) => a + (useShort[i] ? 0 : x), 0)
+    if (!(long > 0)) return need.map((x) => (x / sum) * total)
+    return need.map((x, i) => (useShort[i] ? x : (rest * x) / long))
   }
 
   // ---- 图
@@ -856,10 +900,11 @@ export function exportDocx(rawDoc: Doc, profile: Profile, opts: ExportOptions = 
   const plan = planWord(profile, doc)
   for (const id of resolvedDecl.usedIds) plan.reader.used.add(id)
   for (const id of refItalic.usedItemIds) plan.reader.used.add(id)
+  for (const id of numbered.usedItemIds ?? []) plan.reader.used.add(id)
   const w = new Writer(doc, plan, opts)
   w.generated.push(...resolvedDecl.generated)
   w.warnings.push(...numbered.warnings, ...resolvedDecl.warnings, ...plan.warnings)
-  const title = doc.meta.title
+  const title = doc.meta.title?.split('\n')[0]?.trim() || undefined
   const hp = plan.header
   const pnPlan = plan.pageNumbers
   const usesTitle = !!hp && (hp.odd === 'title' || hp.even === 'title' || HEADER_POS.some((pos) => hp.pieces?.[pos]?.odd === 'title' || hp.pieces?.[pos]?.even === 'title'))
@@ -887,10 +932,16 @@ export function exportDocx(rawDoc: Doc, profile: Profile, opts: ExportOptions = 
   for (const part of doc.parts) {
     const group = order.group.get(part.kind) ?? GROUP_OF[part.kind]
     const title0 = partTitle(part)
+    const isTocPart = part.kind === 'toc' || part.kind === 'toc-en'
     const decl = part.kind === 'declaration'
-    if (!cur || group !== cur.group || (group !== 'cover' && title0) || decl) {
-      // 封面单独一节；每份声明一节（档案要求时另起奇数页）；前置、正文部分里有标题的部分各一节（章另起奇数页）
-      const odd = group === 'cover' ? decl && plan.declarationOdd : !!title0 && plan.oddStart
+    if (!cur || group !== cur.group || (group !== 'cover' && (title0 || isTocPart)) || decl) {
+      // 封面单独一节；每份声明一节（档案要求时另起奇数页）；前置、正文部分按规范奇数页起始规则或双面正文首节另起奇数页
+      const partOdd = plan.oddParts.includes(part.kind)
+      const mainFirstDuplex = Boolean(cur && cur.group !== 'main' && group === 'main' && plan.duplex)
+      const odd =
+        group === 'cover'
+          ? decl && (plan.declarationOdd || partOdd)
+          : mainFirstDuplex || partOdd || (!!(title0 || isTocPart) && plan.oddStart)
       const sect: Section = { group, page: decl ? 'declaration' : group, start: cur && odd ? 'oddPage' : 'nextPage' }
       const namedInCover = (on: typeof pnPlan extends undefined ? never : NonNullable<typeof pnPlan>['on']) =>
         on.kinds.includes(part.kind) && !on.except?.includes(part.kind)
@@ -930,7 +981,13 @@ export function exportDocx(rawDoc: Doc, profile: Profile, opts: ExportOptions = 
             if (title) w.generated.push({ where: '页眉', text: title })
             return title ? `<w:r><w:t xml:space="preserve">${escText(title)}</w:t></w:r>` : ''
           }
-          if (!title0) return ''
+          if (!title0) {
+            if (!isTocPart) return ''
+            const rawTocT = part.kind === 'toc' ? plan.toc.title : plan.toc.titleEn
+            const text = rawTocT && rawTocT.trim().length <= 16 && !/[的及与和页码章节示明至少]/.test(rawTocT) ? rawTocT.trim() : part.kind === 'toc' ? '目录' : 'Contents'
+            w.generated.push({ where: '页眉', text })
+            return `<w:r><w:t xml:space="preserve">${escText(text)}</w:t></w:r>`
+          }
           const text = (title0.label ? title0.label + (plan.headingSep[0] ?? '　') : '') + inlineText(title0.content)
           w.generated.push({ where: '页眉', text })
           // 章标题是一级标题样式：用样式引用域取本页的章名；别的部分（摘要、目录、参考文献、致谢……）各是一节，写固定文字

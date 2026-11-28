@@ -65,6 +65,7 @@ import { printFlow, type StyledItem } from './pipeline.ts'
 import { alignBody, printBody } from './footnote.ts'
 import { applyProfileNumbering, type NumberingChange } from './numbering.ts'
 import { applyRefContainerItalics, wantsRefContainerItalic } from './ref-italic.ts'
+import { detectRunInHeadings } from '../runhead.ts'
 
 /** 成品的一页。 */
 export interface PageInfo {
@@ -450,6 +451,17 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
       const named = (on: Presence | undefined, kind: PartKind | undefined) => !!on && kind !== undefined && on.kinds.includes(kind) && !on.except?.includes(kind)
       const firstNumbered = coverSlots.findIndex((s) => s.source !== undefined && named(pn?.on, kindOf(s)))
       const lead = firstNumbered < 0 ? 0 : coverSlots.length - firstNumbered
+      // 自动插入的空白页（s.source === undefined）：只有档案明确对章节/部分设定了 odd-page 起始规则，
+      // 且该空白页的逻辑奇偶与物理页奇偶一致时，才按范文惯例编页码和印页眉；否则（如仅因双面主体页垫出的过渡空白页，或物理/逻辑奇偶错位的空白页）真正留白。
+      const NON_PART_START: ReadonlySet<PartName> = new Set(['封面', '题名页', '声明页', '页眉', '页码', '页脚', '脚注'])
+      const hasPartOddStart = profile.items.some(
+        (it) => !NON_PART_START.has(it.part) && it.prop === '起始规则' && (it.value === 'odd-page' || it.value === 'odd'),
+      )
+      const shouldDecorateBlank = (s: (typeof slots)[number], seq: number): boolean =>
+        s.group !== 'cover' &&
+        hasPartOddStart &&
+        s.page % 2 === seq % 2 &&
+        s.page % 2 === (s.seq + (s.group === 'front' ? lead : 0)) % 2
       const frontSlots = slots.filter((s) => s.group === 'front')
       const frontSeqMap = new Map<number, number>()
       if (pn) {
@@ -458,10 +470,14 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
         for (let i = 0; i < frontSlots.length; i++) {
           const fs = frontSlots[i]!
           const fk = kindOf(fs)
-          const numbered = fs.source !== undefined ? presentOn(pn.on, 'front', fk) : (started && presentOn(pn.on, 'front', undefined))
+          const nextSeq = fSeq + 1
+          const numbered =
+            fs.source !== undefined
+              ? presentOn(pn.on, 'front', fk)
+              : started && presentOn(pn.on, 'front', undefined) && shouldDecorateBlank(fs, nextSeq)
           if (numbered) {
             started = true
-            fSeq += 1
+            fSeq = nextSeq
             frontSeqMap.set(fs.page, fSeq)
           }
         }
@@ -473,7 +489,11 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
             ? (frontSeqMap.get(s.page) ?? s.seq + lead)
             : s.seq
       const decor: PageDecor[] = slots
-        .filter((s) => s.group !== 'cover' || named(h?.on, kindOf(s)) || named(pn?.on, kindOf(s)))
+        .filter((s) => {
+          if (s.group === 'cover') return s.source !== undefined && (named(h?.on, kindOf(s)) || named(pn?.on, kindOf(s)))
+          if (s.source === undefined) return shouldDecorateBlank(s, seqOf(s) ?? s.seq)
+          return true
+        })
         .map((s) => {
           const pp = runOf(s.group).parts[s.part]
           const kind = pp?.part.kind
@@ -493,7 +513,8 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
                 review.push({ page: s.page, where: '页眉', what })
                 warnings.push(`第 ${s.page} 页 页眉：${what}`)
               }
-              const v = src === 'part' ? nameOf(pp) : src === 'title' ? { text: doc.meta.title?.trim() ?? '' } : src === 'none' ? undefined : { text: headerFill(src.text, s.page) }
+              const headerTitle = (doc.meta.title ?? '').split('\n')[0]?.trim() ?? ''
+              const v = src === 'part' ? nameOf(pp) : src === 'title' ? { text: headerTitle } : src === 'none' ? undefined : { text: headerFill(src.text, s.page) }
               if (v && (`${v.label ?? ''}${v.text}`).trim()) header.push({ pos, ...v })
             }
           const number = pn && presentOn(pn.on, s.group, kind) && (s.group !== 'front' ? seqOf(s) !== undefined : frontSeqMap.has(s.page)) ? formatPageNumber(seq, fmt[group]) : undefined
@@ -585,6 +606,25 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
         review.push(x)
         warnings.push(`第 ${x.page ?? '?'} 页 ${x.where}：${x.what}`)
       }
+      // 未升格的段首加粗短词同行接排起段簇：提示人工复核是否应改用独立成行的次一级标题
+      const unpromotedRunIn = detectRunInHeadings({ ...ordered, parts: main })
+      for (const cluster of unpromotedRunIn.clusters) {
+        const firstId = cluster.hits[0]?.blockId
+        const page = firstId ? map.find((e) => e.id === firstId)?.segments[0]?.page : undefined
+        const where = cluster.parentTitle ? `正文（${[...cluster.parentTitle].slice(0, 16).join('')}）` : '正文'
+        const examples = cluster.hits
+          .slice(0, 3)
+          .map((h) => `「${h.headText}」`)
+          .join('、')
+        const advice =
+          cluster.parentLevel === 4
+            ? '当前已在四级标题下，建议改为带括号序号的独立行或直接融入正文叙述'
+            : '学位论文通常建议改用独立成行的次一级标题'
+        const what = `这一处有 ${cluster.hits.length} 段以加粗短词（如${examples}${cluster.hits.length > 3 ? '等' : ''}）同行接排起段，${advice}`
+        const item: ReviewItem = { ...(page !== undefined ? { page } : {}), where, what }
+        review.push(item)
+        warnings.push(`${page !== undefined ? `第 ${page} 页 ` : ''}${where}：${what}`)
+      }
       // 表格单元格里排不出来的图片（WMF 这类）：列成要人看的事
       const tablePage = new Map(map.map((e) => [e.id, e.segments[0]?.page]))
       for (const x of cellImageNotes({ ...ordered, parts: [...front, ...main] })) {
@@ -637,6 +677,10 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
           ...(d?.header && headerText(d.header) ? { header: headerText(d.header) } : {}),
         }
       })
+      for (const x of abstractOverflowNotes(runs, map, pageTable, profile)) {
+        review.push(x)
+        warnings.push(`第 ${x.page} 页 ${x.where}：${x.what}`)
+      }
       const target = new Map(map.map((e) => [e.id, e.segments[0]?.page]))
       const toc: TocLine[] = []
       for (const lang of ['zh', 'en'] as const) {
@@ -702,9 +746,98 @@ function prepare(p: Part, profile: Profile): Prepared {
     ...(titleLook ? { titleLook } : {}),
   }
   if (toc && !title) {
-    const t = findItem(profile, toc === 'zh' ? '目录' : '英文目录', '内容')?.value
-    if (typeof t !== 'string' || !t) throw new ProfileUnusableError(profile.id, [`${toc === 'zh' ? '目录' : '英文目录'}/内容（文档里的目录没有标题，要用档案写的标题）`])
-    out.genTitle = t
+    const slotted = findItem(profile, toc === 'zh' ? '目录' : '英文目录', '内容', { slot: 'title' })?.value
+    const plain = findItem(profile, toc === 'zh' ? '目录' : '英文目录', '内容')?.value
+    const pick = [slotted, plain].find(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0 && v.trim().length <= 16 && !/[的及与和页码章节示明至少]/.test(v),
+    )
+    out.genTitle = pick?.trim() ?? (toc === 'zh' ? '目录' : 'Contents')
+  }
+  return out
+}
+
+const ABSTRACT_SINGLE_PAGE_RE =
+  /(?:[一1]\s*页(?:之?内|为限|以内)|不超[过出]\s*[一1]\s*页|控制在?\s*[一1]\s*页|同\s*一?\s*页(?:之?内)?)/
+const ABSTRACT_SINGLE_PAGE_NEG_RE = /(?:不限|不必|无需|不要求)[^。；，,\n]{0,6}(?:[一1]\s*页|同\s*一?\s*页)/
+
+/** 判断档案是否对指定摘要（或关键词）提出置于一页内 / 同页的要求（检查 profile.items 的 value / say）。 */
+export function wantsAbstractSinglePage(profile: Profile, kind: 'abstract-zh' | 'abstract-en'): boolean {
+  const ownPart: PartName = kind === 'abstract-zh' ? '中文摘要' : '英文摘要'
+  const otherPart: PartName = kind === 'abstract-zh' ? '英文摘要' : '中文摘要'
+  let matched = false
+  for (const it of profile.items) {
+    const sayVal = `${it.say ?? ''} ${typeof it.value === 'string' ? it.value : ''}`
+    if (!ABSTRACT_SINGLE_PAGE_RE.test(sayVal) || ABSTRACT_SINGLE_PAGE_NEG_RE.test(sayVal)) continue
+    if (it.part === ownPart || it.part === '关键词') {
+      noteItemUse(it)
+      matched = true
+      continue
+    }
+    if (it.part === otherPart || it.part === '全文' || it.part === '其他') {
+      const mentionsThis =
+        kind === 'abstract-zh'
+          ? /中文摘要|中[、和及与]?英文摘要/.test(sayVal)
+          : /英文摘要|外文摘要|abstract|中[、和及与]?英文摘要/i.test(sayVal)
+      if (mentionsThis) {
+        noteItemUse(it)
+        matched = true
+      }
+    }
+  }
+  return matched
+}
+
+const KW_PREFIX_RE = /^(?:关键词|关键字|Key\s*words?)\s*[：:]/i
+
+/** 检查中英文摘要与关键词是否违反“一页内”要求或出现关键词单独落到下一页的孤页现象。 */
+function abstractOverflowNotes(
+  runs: readonly GroupRun[],
+  map: readonly FlowEntry[],
+  pageTable: readonly PageInfo[],
+  profile: Profile,
+): ReviewItem[] {
+  const blankPages = new Set(pageTable.filter((p) => p.blank).map((p) => p.page))
+  const entryById = new Map(map.map((e) => [e.id, e]))
+  const out: ReviewItem[] = []
+  for (const r of runs) {
+    if (r.group === 'cover') continue
+    r.parts.forEach((pp, partIdx) => {
+      const kind = pp.part.kind
+      if (kind !== 'abstract-zh' && kind !== 'abstract-en') return
+      const kwIds = new Set(
+        pp.part.blocks
+          .filter((b) => b.kind === 'keywords' || (b.kind === 'paragraph' && KW_PREFIX_RE.test(inlineText(b.content).trim())))
+          .map((b) => b.id),
+      )
+      const allPages = new Set<number>()
+      const kwPages = new Set<number>()
+      const nonKwPages = new Set<number>()
+      r.items.forEach((it, idx) => {
+        if (r.itemPart[idx] !== partIdx || it.foot) return
+        const entry = entryById.get(it.id)
+        for (const sg of entry?.segments ?? []) {
+          if (!sg.baselines.length || blankPages.has(sg.page)) continue
+          allPages.add(sg.page)
+          if (kwIds.has(it.id)) kwPages.add(sg.page)
+          else nonKwPages.add(sg.page)
+        }
+      })
+      const pages = [...allPages].sort((a, b) => a - b)
+      if (pages.length < 2) return
+      const lastPage = pages.at(-1)!
+      const orphanKw = kwPages.has(lastPage) && !nonKwPages.has(lastPage)
+      const singlePageRule = wantsAbstractSinglePage(profile, kind)
+      if (!singlePageRule && !orphanKw) return
+      const where = kind === 'abstract-zh' ? '中文摘要' : '英文摘要'
+      const kwName = kind === 'abstract-zh' ? '关键词' : '英文关键词'
+      const page = orphanKw && !singlePageRule ? lastPage : pages[1]!
+      const what = orphanKw
+        ? singlePageRule
+          ? `${where}与${kwName}排成了${pages.length}页（${kwName}单独落到了第${lastPage}页），规范要求置于一页内，建议精简摘要字数以置入一页内`
+          : `${where}与${kwName}排成了${pages.length}页，${kwName}单独落到了第${lastPage}页，建议精简摘要字数以置入一页内`
+        : `${where}${kwPages.size ? `与${kwName}` : ''}排成了${pages.length}页，规范要求置于一页内，建议精简摘要字数以置入一页内`
+      out.push({ page, where, what })
+    })
   }
   return out
 }

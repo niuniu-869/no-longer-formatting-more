@@ -50,6 +50,7 @@ const USAGE = `用法：
   nlfm profile <名字或文件> [--json]
   nlfm roles [--json]
   nlfm export <doc.json> --profile <名字或文件> --out <out.docx> [--json]
+  nlfm update [--check | --auto] [--json]
 render 加 --whole 排整本：摘要、目录（自动生成）、正文分段编页码，章另起奇数页，加页眉页码；不加只排正文流。
 check 的 --map 是 render 写出的对照表（自己排的 PDF 才有）；不给就按档案的特征认块。
 measure-page 量一页：每行带行号（从上往下 1 起）、基线（从页顶起算）、距页底、左右端、字号、字体、加粗、对齐。
@@ -86,6 +87,9 @@ const writeJson = (f: string, v: unknown) => {
 }
 
 export async function main(argv: string[], out: (s: string) => void = (s) => process.stdout.write(s)): Promise<number> {
+  process.stdout.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EPIPE') process.exit(0)
+  })
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,

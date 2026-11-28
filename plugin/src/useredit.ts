@@ -43,11 +43,19 @@ const PART_ALIASES: Record<string, string> = {
   四级标题: '四级标题',
   表名: '表题',
   表题: '表题',
+  表注: '表注',
+  表的资料来源: '表注',
+  表格资料来源: '表注',
   表头: '表格',
   表内文字: '表内文字',
   表格: '表格',
   图名: '图题',
   图题: '图题',
+  图注: '图注',
+  图的资料来源: '图注',
+  图片资料来源: '图注',
+  图表来源: '图注',
+  引用标注: '引用标注',
   页边距: '页边距',
   页面: '页边距',
   正文: '正文',
@@ -108,6 +116,14 @@ const r2 = (v: number) => Math.round(v * 100) / 100
 
 const TABLE_TEXT_PROPS: ReadonlySet<string> = new Set(['字体', '西文字体', '字号', '行距'])
 
+const SYNTHETIC_PLACEMENT_ITEMS: Readonly<Record<string, FormatItem>> = {
+  表题: { id: 'table-caption.position', part: '表题', prop: '位置', say: '表名置于表上方', value: '表上方', unit: '无', source: { kind: 'default', why: '通行做法' } },
+  表注: { id: 'table-note.position', part: '表注', prop: '位置', say: '资料来源置于表下方', value: '表下方', unit: '无', source: { kind: 'default', why: '通行做法' } },
+  图题: { id: 'figure-caption.position', part: '图题', prop: '位置', say: '图名置于图下方', value: '图下方', unit: '无', source: { kind: 'default', why: '通行做法' } },
+  图注: { id: 'figure-note.position', part: '图注', prop: '位置', say: '资料来源置于图名下方', value: '图名之下', unit: '无', source: { kind: 'default', why: '通行做法' } },
+  引用标注: { id: 'cite.position', part: '引用标注', prop: '位置', say: '引用标注置于正文中', value: 'inline', unit: '无', source: { kind: 'default', why: '通行做法' } },
+}
+
 export function resolveTargetItem(items: readonly FormatItem[], input: UserEditInput): FormatItem | undefined {
   const wantedId = input.id?.trim()
   if (wantedId) {
@@ -131,7 +147,8 @@ export function resolveTargetItem(items: readonly FormatItem[], input: UserEditI
     items.find((x) => x.part === part && x.prop === prop && !x.slot && !x.id.endsWith('.front')) ??
     items.find((x) => x.part === part && x.prop === prop) ??
     (prop === '页眉距' ? items.find((x) => x.part === '页眉' && x.prop === '位置' && !x.slot) : undefined) ??
-    (prop === '页脚距' ? items.find((x) => x.part === '页码' && x.prop === '位置' && !x.slot) : undefined)
+    (prop === '页脚距' ? items.find((x) => x.part === '页码' && x.prop === '位置' && !x.slot) : undefined) ??
+    (prop === '位置' && SYNTHETIC_PLACEMENT_ITEMS[part] ? structuredClone(SYNTHETIC_PLACEMENT_ITEMS[part]) : undefined)
   )
 }
 
@@ -215,6 +232,50 @@ export function parseUserFormatValue(
     return { ok: true, prop, say: `${prop}${amt.value}行`, value: amt.value, unit: '行' }
   }
 
+  if (prop === '位置') {
+    if (target.part === '表题' || target.part === '表注' || target.part === '图题' || target.part === '图注') {
+      const parsed = e.parseRelativePlacement(target.part, raw, raw)
+      if (parsed) {
+        const stdValue =
+          target.part === '表题'
+            ? parsed.relation === 'below' ? '表下方' : '表上方'
+            : target.part === '表注'
+              ? parsed.relation === 'above' ? '表上方' : '表下方'
+              : target.part === '图题'
+                ? parsed.relation === 'above' ? '图上方' : '图下方'
+                : parsed.ambiguousBelowFigure
+                  ? '图名之下'
+                  : parsed.relation === 'above'
+                    ? '图名之上'
+                    : '图名之下'
+        return { ok: true, prop: '位置', say: raw, value: stdValue, unit: '无' }
+      }
+      const amt = parseAmount(raw)
+      if (!(amt && amt.value > 0 && amt.value <= 500 && /毫米|mm|厘米|cm|磅|pt|英寸|in/i.test(raw))) {
+        const hint =
+          target.part === '图注'
+            ? '图注位置请填：图名之下 或 图名之上'
+            : target.part === '图题'
+              ? '图题位置请填：图下方 或 图上方'
+              : target.part === '表题'
+                ? '表题位置请填：表上方 或 表下方'
+                : '表注位置请填：表下方 或 表上方'
+        return { ok: false, error: hint }
+      }
+    } else if (target.part === '引用标注') {
+      if (/^(?:上标|右上角?|superscript|super)$/i.test(raw)) {
+        return { ok: true, prop: '位置', say: /^(?:super|superscript)$/i.test(raw) ? '上标' : raw, value: 'super', unit: '无' }
+      }
+      if (/^(?:平排|同行|同一行|与正文同高?|inline)$/i.test(raw)) {
+        return { ok: true, prop: '位置', say: /^inline$/i.test(raw) ? '平排' : raw, value: 'inline', unit: '无' }
+      }
+      if (/^(?:照原稿|保持原样|asis)$/i.test(raw)) {
+        return { ok: true, prop: '位置', say: /^asis$/i.test(raw) ? '照原稿' : raw, value: 'asis', unit: '无' }
+      }
+      return { ok: false, error: '引用标注位置请填：上标、平排 或 照原稿' }
+    }
+  }
+
   if (prop === '上边距' || prop === '下边距' || prop === '左边距' || prop === '右边距' || prop === '页眉距' || prop === '页脚距' || prop === '位置') {
     const amt = parseAmount(raw)
     if (!amt || amt.value <= 0 || amt.value > 500) {
@@ -275,6 +336,8 @@ function syncItemCheck(e: Engine, it: FormatItem): void {
     }
   } else if (it.prop === '行距' && typeof it.value === 'number' && it.unit === '磅') {
     it.check = { metric: 'pitch', of, target: r2(it.value), tol: 0.5 }
+  } else if (it.prop === '位置' && typeof it.value === 'string') {
+    delete it.check
   }
 }
 
@@ -302,7 +365,8 @@ export function applyUserEditsToProfile(e: Engine, profile: Profile, edits: read
     const idx = items.findIndex((x) => x.id === ed.id)
     const cur = idx >= 0 ? items[idx]! : resolveTargetItem(items, { id: ed.id, part: ed.part, prop: ed.prop, value: ed.raw })
     if (!cur) continue
-    const pos = idx >= 0 ? idx : items.indexOf(cur)
+    const existingIdx = idx >= 0 ? idx : items.indexOf(cur)
+    const pos = existingIdx >= 0 ? existingIdx : items.length
     // 借用 tidySpecItem 做 Word 单位换算（先挂 spec source，换算完再标 user）
     const temp: FormatItem = {
       ...cur,
@@ -442,7 +506,7 @@ export async function recordUserEdits(
 }
 
 /** 常见属性在面板点“改”时给用户的快捷预设。 */
-export function presetsForProp(prop: string): readonly string[] {
+export function presetsForProp(prop: string, part?: string): readonly string[] {
   switch (prop) {
     case '字号': return ['三号', '小三', '四号', '小四', '五号', '小五']
     case '字体': return ['宋体', '黑体', '仿宋', '楷体', 'Times New Roman']
@@ -460,6 +524,14 @@ export function presetsForProp(prop: string): readonly string[] {
     case '右边距': return ['2.5厘米', '2.54厘米', '3厘米', '2厘米']
     case '页眉距':
     case '页脚距': return ['1.5厘米', '1.75厘米', '2厘米']
+    case '位置':
+      if (part === '图注') return ['图名之下', '图名之上']
+      if (part === '图题') return ['图下方', '图上方']
+      if (part === '表题') return ['表上方', '表下方']
+      if (part === '表注') return ['表下方', '表上方']
+      if (part === '引用标注') return ['上标', '平排', '照原稿']
+      if (part === '页眉' || part === '页码') return ['1.5厘米', '1.75厘米', '2厘米']
+      return []
     case '起始规则': return ['另起一页', '奇数页起', '接排']
     default: return []
   }
@@ -467,5 +539,5 @@ export function presetsForProp(prop: string): readonly string[] {
 
 export const EDITABLE_PROPS: ReadonlySet<string> = new Set([
   '字号', '字体', '西文字体', '加粗', '对齐', '行距', '首行缩进', '悬挂缩进',
-  '段前', '段后', '上边距', '下边距', '左边距', '右边距', '页眉距', '页脚距', '起始规则',
+  '段前', '段后', '上边距', '下边距', '左边距', '右边距', '页眉距', '页脚距', '位置', '起始规则',
 ])

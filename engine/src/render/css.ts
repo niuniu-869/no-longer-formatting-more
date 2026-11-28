@@ -9,7 +9,7 @@
 // 所有 px 取整：基线在 PDF 里对齐到整 px（0.1pt），取整后同一种排法在页面任何位置量出来都一样。
 
 import { pathToFileURL } from 'node:url'
-import { FONT_ALIASES, fontFileForPdf, type FontTable } from '../fonts.ts'
+import { boldFaceFileForPdf, FONT_ALIASES, fontFileForPdf, type FontTable } from '../fonts.ts'
 import { CSS_PX_PER_PT } from '../units.ts'
 import { blockCss } from './blocks/index.ts'
 import { mathFont } from './blocks/equation.ts'
@@ -111,19 +111,23 @@ class FontFaces {
     const fam = `nf${this.faces.size}`
     const range = latin ? `;unicode-range:${LATIN_RANGE}` : ''
     const face = (family: string, file: string, weight: number, style: string) =>
-      `@font-face{font-family:${family};src:url("${pathToFileURL(fontFileForPdf(file)).href}");font-weight:${weight};font-style:${style}${range}}`
-    this.css.push(face(fam, files.regular, 400, 'normal'))
-    if (files.bold) this.css.push(face(fam, files.bold, 700, 'normal'))
-    if (files.italic) this.css.push(face(fam, files.italic, 400, 'italic'))
-    if (files.boldItalic) this.css.push(face(fam, files.boldItalic, 700, 'italic'))
+      `@font-face{font-family:${family};src:url("${pathToFileURL(file).href}");font-weight:${weight};font-style:${style}${range}}`
+    const regFile = fontFileForPdf(files.regular)
+    const boldFile = boldFaceFileForPdf(files)
+    const italicFile = files.italic ? fontFileForPdf(files.italic) : undefined
+    const boldItalicFile = files.boldItalic ? fontFileForPdf(files.boldItalic) : undefined
+    this.css.push(face(fam, regFile, 400, 'normal'))
+    if (boldFile) this.css.push(face(fam, boldFile, 700, 'normal'))
+    if (italicFile) this.css.push(face(fam, italicFile, 400, 'italic'))
+    if (boldItalicFile) this.css.push(face(fam, boldItalicFile, 700, 'italic'))
     // 自定义 CSS 使用学校规范里常见的真实字体名时，也指向同一份本地字体。
     for (const aliasName of [name, ...(FONT_ALIASES[name] ?? [])]) {
       this.aliased.add(aliasName)
       const alias = JSON.stringify(aliasName)
-      this.css.push(face(alias, files.regular, 400, 'normal'))
-      if (files.bold) this.css.push(face(alias, files.bold, 700, 'normal'))
-      if (files.italic) this.css.push(face(alias, files.italic, 400, 'italic'))
-      if (files.boldItalic) this.css.push(face(alias, files.boldItalic, 700, 'italic'))
+      this.css.push(face(alias, regFile, 400, 'normal'))
+      if (boldFile) this.css.push(face(alias, boldFile, 700, 'normal'))
+      if (italicFile) this.css.push(face(alias, italicFile, 400, 'italic'))
+      if (boldItalicFile) this.css.push(face(alias, boldItalicFile, 700, 'italic'))
     }
     this.faces.set(key, fam)
     return fam
@@ -158,7 +162,7 @@ export function buildCss(spec: LayoutSpec, p: CssParams, fonts: FontTable): stri
     '.nlfm{margin:0;padding:0;border:0}',
     // 校准页上每个样本另起一页；浏览器在强制分页后保留 margin-top，负的间距会把它顶回上一页，所以清零
     '.nlfm-cal-break{break-before:page;margin-top:0!important}',
-    'b{font-weight:700} i{font-style:italic}',
+    'b{font-weight:700;line-height:0} i{font-style:italic;line-height:0}',
     // 作者原文里的上下标：三分之二字号；line-height 0 不撑开行框
     '.x-sup,.x-sub{font-size:0.667em;line-height:0}',
     '.x-sup{vertical-align:super}.x-sub{vertical-align:sub}',

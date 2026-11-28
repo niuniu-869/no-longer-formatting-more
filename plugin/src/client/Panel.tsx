@@ -48,6 +48,11 @@ export function coverText(labels: readonly string[]): string {
   return `我在面板上改了封面上的${labels.length}栏（${labels.join('、')}），请按新的封面重排。`
 }
 
+/** 面板上补录了缺失项或清理非正式符号后替用户发的话（不把大段内容贴进对话）。 */
+export function quickFixText(labels: readonly string[]): string {
+  return `我在面板上完成了${labels.join('、')}，请按更新后的内容重新生成PDF和Word。`
+}
+
 /** 面板上改了格式项且需要重排时，替用户发给排版员的自然中文（不暴露内部工具名）。 */
 export function formatEditPrompt(partLabel: string, prop: string, say: string, verifyDone: boolean): string {
   if (verifyDone) {
@@ -135,6 +140,21 @@ export function useSessionState(sessionId: string | undefined, mode: Mode | unde
         return false
       }
       const sent = await sayToSession(sessions?.(), sessionId, coverText(labels))
+      setRelay(sent ? 'auto' : 'manual')
+      return sent
+    },
+    quickFix: async (
+      patch: { titleEn?: string; abstractEn?: string; keywordsEn?: string; keywordsZh?: string; stripEmoji?: boolean },
+      labels: string[],
+    ): Promise<boolean> => {
+      if (!sessionId) return false
+      try {
+        newer(await post(`quick-fix?session=${encodeURIComponent(sessionId)}`, patch))
+      } catch (err) {
+        fail(err)
+        return false
+      }
+      const sent = await sayToSession(sessions?.(), sessionId, quickFixText(labels))
       setRelay(sent ? 'auto' : 'manual')
       return sent
     },
@@ -275,6 +295,7 @@ export function createPanel(sessions?: () => SessionsLike | undefined, sidebar?:
         actions={{
           answer: actions.answer,
           cover: actions.cover,
+          quickFix: actions.quickFix,
           editFormat: actions.editFormat,
           continueRun: actions.continueRun,
           newSession: startNewSession,

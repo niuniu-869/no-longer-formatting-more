@@ -6,7 +6,8 @@
 // 行距按格式项 say 里规范的说法设（“1.5 倍行距”就设 1.5 倍）；段前段后、页边距由基线距离换算（spacing.ts，没在 Word 里验证）。
 // 档案没写、只能用默认值的设置记进 defaults；读过的格式项记进 used，没读过的由调用方列出来。
 
-import type { Doc } from '../model.ts'
+import type { Doc, PartKind } from '../model.ts'
+import { resolveFigurePlacement, resolveTableCaptionAbove } from '../placement.ts'
 import { ALIGNS, type Align, findGap, findItem, type FormatItem, itemIndentPt, itemPt, itemQueryKey, itemSizePt, noteItemUse, paperSize, type PartName, type Profile, type PropName } from '../profile.ts'
 import { HEADER_POS, type HeaderContent, type HeaderPos, parseHeaderContent, parsePairs, type Presence, resolveFurniture, sanitizeHeaderRule } from '../render/page/style.ts'
 import { partTitle, shiftAppendix } from '../render/parts/plan.ts'
@@ -251,14 +252,22 @@ export interface WordPlan {
   /** 各部分是否从奇数页开始（章标题的起始规则）；声明是否每份另起奇数页（声明页的起始规则）。 */
   oddStart: boolean
   declarationOdd: boolean
+  /** 全文是否双面打印（双面时主体部分从奇数页右页起，与 PDF typeset 一致）。 */
+  duplex: boolean
+  /** 档案单独指定了“起始规则 = odd-page”的部位对应的 PartKind。 */
+  oddParts: PartKind[]
   footnote: { numFmt: string; restart: 'eachPage' | 'eachSect' | 'continuous' }
   /** asis：档案写“照原稿”，原稿里平排的那几处（cite.sup === false）单独压回平排。 */
   cite: { superscript: boolean; asis: boolean }
   /** 标题的编号和题名之间写什么（1 到 4 级）。 */
   headingSep: string[]
   toc: { depth: number; title?: string; titleEn?: string }
-  /** 三线表栏目线（表头下）的粗细，pt。 */
+  /** 三线表顶线、栏目线（表头下）、底线的粗细，pt。 */
+  tableTopRule: number
   tableMidRule?: number
+  tableBottomRule: number
+  /** 独立公式主体对齐方式（默认居中，配合右对齐编号制表位）。 */
+  equationAlign: Align
   /** 表名在表上还是表下；图名在图上还是图下、资料来源在图名之上还是之下（档案的“位置”文字说明）。 */
   placement: { tableCaptionAbove: boolean; figureCaptionAbove: boolean; figureNotesBeforeCaption: boolean }
   /** 整页版心宽，pt（目录的右对齐制表位用）。 */
@@ -308,7 +317,24 @@ export function planWord(profile: Profile, doc: Doc): WordPlan {
   const h1 = h[0]!
   const h1Pos = P.item('一级标题', '位置')
   const h1Start = P.item('一级标题', '起始规则')
-  const oddStart = h1Start?.value === 'odd-page'
+  const isOddVal = (v: unknown) => v === 'odd-page' || v === 'odd'
+  const oddStart = isOddVal(h1Start?.value)
+  const ODD_PART_MAP: readonly [PartName, PartKind][] = [
+    ['中文摘要', 'abstract-zh'],
+    ['英文摘要', 'abstract-en'],
+    ['目录', 'toc'],
+    ['英文目录', 'toc-en'],
+    ['一级标题', 'chapter'],
+    ['参考文献', 'references'],
+    ['附录', 'appendix'],
+    ['致谢', 'acknowledgements'],
+    ['成果清单', 'achievements'],
+    ['声明页', 'declaration'],
+  ]
+  const oddParts: PartKind[] = []
+  for (const [partName, kind] of ODD_PART_MAP) {
+    if (isOddVal(findItem(profile, partName, '起始规则')?.value)) oddParts.push(kind)
+  }
 
   // ---- 页面
   const left = ptOf(P.item('页边距', '左边距')) ?? 90
@@ -445,13 +471,14 @@ export function planWord(profile: Profile, doc: Doc): WordPlan {
   const tocTitleEn = P.item('英文目录', '内容')
 
   // 表名、图名、资料来源的上下位置
-  const tcapPos = P.item('表题', '位置')?.value
-  const fcapPos = P.item('图题', '位置')?.value
-  const fnotePos = P.item('图注', '位置')?.value
+  P.item('表题', '位置')
+  P.item('图题', '位置')
+  P.item('图注', '位置')
+  const figPlacement = resolveFigurePlacement(profile)
   const placement = {
-    tableCaptionAbove: !(typeof tcapPos === 'string' && /下/.test(tcapPos)),
-    figureCaptionAbove: typeof fcapPos === 'string' && /上/.test(fcapPos),
-    figureNotesBeforeCaption: typeof fnotePos === 'string' && /图[名题]之?上/.test(fnotePos),
+    tableCaptionAbove: resolveTableCaptionAbove(profile),
+    figureCaptionAbove: figPlacement.captionAbove,
+    figureNotesBeforeCaption: figPlacement.notesBeforeCaption,
   }
 
   // ---- 段前段后（spacing.ts）
@@ -648,7 +675,19 @@ export function planWord(profile: Profile, doc: Doc): WordPlan {
   add({ id: SID.figure, name: '图', type: 'paragraph', part: '图', basedOn: SID.body, look: { ...centered(body), line: SINGLE }, keepNext: true, ...sp('图') })
   add({ id: SID.figureCaption, name: '图题', type: 'paragraph', part: '图题', basedOn: SID.caption, next: SID.body, qFormat: true, look: fcap, keepLines: true, ...sp('图题') })
   add({ id: SID.figureNote, name: '图注', type: 'paragraph', part: '图注', basedOn: SID.body, qFormat: true, look: fnote, keepNext: true, ...sp('图注') })
-  add({ id: SID.equation, name: '公式', type: 'paragraph', part: '公式', basedOn: SID.body, look: eq, ...sp('公式') })
+  add({
+    id: SID.equation,
+    name: '公式',
+    type: 'paragraph',
+    part: '公式',
+    basedOn: SID.body,
+    look: eq,
+    tabs: [
+      { val: 'center', pos: textWidth / 2 },
+      { val: 'right', pos: textWidth },
+    ],
+    ...sp('公式'),
+  })
   add({ id: SID.ref, name: 'Bibliography', type: 'paragraph', part: '参考文献', basedOn: SID.body, uiPriority: 37, look: ref, ...sp('参考文献') })
   add({ id: SID.keywords, name: '关键词', type: 'paragraph', part: '关键词', basedOn: SID.body, qFormat: true, look: kw, ...sp('关键词') })
   add({ id: SID.keywordsEn, name: '英文关键词', type: 'paragraph', part: '关键词', basedOn: SID.keywords, look: kw, ...sp('关键词') })
@@ -750,12 +789,17 @@ export function planWord(profile: Profile, doc: Doc): WordPlan {
       : {}),
     oddStart,
     declarationOdd,
+    duplex: duplexDoc,
+    oddParts,
     footnote: { numFmt: fnFmt ?? 'decimal', restart },
     cite: { superscript: citePos?.value !== 'inline', asis: citePos?.value === 'asis' },
     headingSep,
     toc: { depth, ...(typeof tocTitle?.value === 'string' ? { title: tocTitle.value } : {}), ...(typeof tocTitleEn?.value === 'string' ? { titleEn: tocTitleEn.value } : {}) },
     placement,
+    tableTopRule: ruleW(0, 1),
     tableMidRule: ruleW(1, 0.5),
+    tableBottomRule: ruleW(2, 1),
+    equationAlign: eq.align,
     textWidth,
     spacing,
     predicted,

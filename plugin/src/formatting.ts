@@ -6,7 +6,9 @@ import type { Engine, FormatItem, PageLines, Profile } from './engine.ts'
 import { fillMissing, wordScriptSize } from './buildfix.ts'
 import { GROUPS, type GroupId, partName } from './groups.ts'
 import { parseAmount, tidySpecItem, type WordSetting, wordToBaselines } from './wordspec.ts'
-import { canonicalPlace, type DroppedItem, type Normalized, normalizeWording, quoteFound } from './normalize.ts'
+import { canonicalPlace, type DroppedItem, levelSizeMismatchInQuote, type Normalized, normalizeWording, quoteFound } from './normalize.ts'
+
+export { levelSizeMismatchInQuote }
 
 export interface Area {
   id: GroupId
@@ -65,6 +67,8 @@ export interface SampleStats {
    * 左端、右端的满行位置（同引擎 edgeMode：离最靠边的不到 15 磅的里面取出现最多的；先去掉零星几处溢出的行）。
    */
   frame?: { left: number; right: number; size: number; lines: number; pages: number }
+  /** 范文中同一页紧邻的图注与图题的上下先后统计。 */
+  figureNoteOrder?: { value: '图名之上' | '图名之下'; above: number; below: number }
 }
 
 /** 认不出范文正文时按版面统计量的版心边界：source.measured 以这几个字开头（honest.ts 据此列进复核，不算按模板核对通过）。 */
@@ -149,7 +153,13 @@ function mode<T extends string | number>(xs: readonly T[]): T | undefined {
 export function measureSample(
   e: Engine,
   pages: readonly PageLines[],
-  labeled: readonly { page: number; width: number; height: number; lines: readonly { part?: string; baseline: number; size: number; bold: boolean; line: { font: string } }[] }[],
+  labeled: readonly {
+    page: number
+    width: number
+    height: number
+    lines: readonly { part?: string; baseline: number; size: number; bold: boolean; line: { font: string }; furniture?: boolean; inside?: string }[]
+    images?: readonly { top: number; bottom: number; part?: string }[]
+  }[],
   map: Parameters<Engine['layoutStats']>[0],
 ): SampleStats {
   const first = labeled[0]
@@ -222,7 +232,56 @@ export function measureSample(
     ? { thickness: mode(footCandidates.map((r) => r1(r.thickness))) ?? 0.5, length: mode(footCandidates.map((r) => r1(r.x1 - r.x0))) ?? 110, above: mode(footCandidates.map((r) => r1(Math.min(...(labeled.find((p) => p.page === r.page)?.lines.filter((l) => l.part === '脚注').map((f) => f.baseline) ?? [r.top])!) - r.top))) ?? 8 }
     : undefined
   const rules = headerRule || table || footnote ? { ...(headerRule ? { header: headerRule } : {}), ...(table ? { table } : {}), ...(footnote ? { footnote } : {}) } : undefined
-  return { paper, pages: pages.length, parts, gaps, ...(lpp !== undefined ? { linesPerPage: lpp } : {}), ...(last !== undefined ? { lastBaseline: last } : {}), ...(rules ? { rules } : {}), ...(frame ? { frame } : {}) }
+  let figNoteAbove = 0
+  let figNoteBelow = 0
+  for (const p of labeled) {
+    const rawItems: { kind: 'line' | 'image'; part: string; top: number; bottom: number }[] = []
+    for (const l of p.lines) {
+      if (!l.part || l.furniture || l.inside || l.part === '页眉' || l.part === '页码' || l.part === '页脚') continue
+      rawItems.push({ kind: 'line', part: l.part, top: l.baseline, bottom: l.baseline })
+    }
+    for (const im of p.images ?? []) {
+      rawItems.push({ kind: 'image', part: im.part ?? '图', top: im.top, bottom: im.bottom })
+    }
+    rawItems.sort((a, b) => a.top - b.top)
+    const seq: { part: string; top: number; bottom: number }[] = []
+    for (const it of rawItems) {
+      const prev = seq.at(-1)
+      if (it.kind === 'line' && prev && prev.part === it.part && prev.part !== '图' && prev.part !== '公式') {
+        prev.bottom = Math.max(prev.bottom, it.bottom)
+      } else {
+        seq.push({ part: it.part, top: it.top, bottom: it.bottom })
+      }
+    }
+    for (let i = 0; i + 1 < seq.length; i += 1) {
+      const a = seq[i]!
+      const b = seq[i + 1]!
+      const dist = b.top - a.bottom
+      if (dist < -2 || dist > 80) continue
+      if (a.part === '图注' && b.part === '图题') {
+        figNoteAbove += 1
+        i += 1
+      } else if (a.part === '图题' && b.part === '图注') {
+        figNoteBelow += 1
+        i += 1
+      }
+    }
+  }
+  const figureNoteOrder: SampleStats['figureNoteOrder'] =
+    figNoteAbove + figNoteBelow > 0 && figNoteAbove !== figNoteBelow
+      ? { value: figNoteAbove > figNoteBelow ? '图名之上' : '图名之下', above: figNoteAbove, below: figNoteBelow }
+      : undefined
+  return {
+    paper,
+    pages: pages.length,
+    parts,
+    gaps,
+    ...(lpp !== undefined ? { linesPerPage: lpp } : {}),
+    ...(last !== undefined ? { lastBaseline: last } : {}),
+    ...(rules ? { rules } : {}),
+    ...(frame ? { frame } : {}),
+    ...(figureNoteOrder ? { figureNoteOrder } : {}),
+  }
 }
 
 const sampleFont = (font: string | undefined): string | undefined => {
@@ -250,9 +309,9 @@ export function sampleItems(s: SampleStats): FormatItem[] {
     const font = part === '参考文献' && /times|roman/i.test(x.font ?? '') ? '宋体' : sampleFont(x.font)
     if (font) add({ id: `${id}.font`, part: part as FormatItem['part'], prop: '字体', say: `${part}字体同范文`, value: font, unit: '无', source: src('字体', font), ...(part === '正文' ? { check: { metric: 'font', of: '正文', script: 'cjk', target: font } as const } : {}) })
     if (x.size !== undefined) add({ id: `${id}.size`, part: part as FormatItem['part'], prop: '字号', say: `${part}字号同范文`, value: x.size, unit: '磅', source: src('字号', x.size), check: { metric: 'font-size', of: part as never, target: x.size, tol: 0.3 } })
-    if (x.bold !== undefined) add({ id: `${id}.bold`, part: part as FormatItem['part'], prop: '加粗', say: `${part}是否加粗同范文`, value: x.bold, unit: '无', source: src('加粗', x.bold), check: { metric: 'bold', of: part as never, target: x.bold } })
+    if (x.bold !== undefined && part !== '表内文字') add({ id: `${id}.bold`, part: part as FormatItem['part'], prop: '加粗', say: `${part}是否加粗同范文`, value: x.bold, unit: '无', source: src('加粗', x.bold), check: { metric: 'bold', of: part as never, target: x.bold } })
     if (x.pitch !== undefined) add({ id: `${id}.pitch`, part: part as FormatItem['part'], prop: '行距', say: `${part}行距同范文`, value: x.pitch, unit: '磅', source: src('行距', x.pitch), check: { metric: 'pitch', of: part as never, target: x.pitch, tol: 0.3 } })
-    if (x.firstBaseline !== undefined) add({ id: `${id}.position`, part: part as FormatItem['part'], prop: '位置', say: `${part}位置同范文`, value: x.firstBaseline, unit: '磅', source: src('页首基线', x.firstBaseline), check: { metric: 'position', of: part as never, target: x.firstBaseline, tol: 0.6 } })
+    if (x.firstBaseline !== undefined && !(part === '图注' && s.figureNoteOrder)) add({ id: `${id}.position`, part: part as FormatItem['part'], prop: '位置', say: `${part}位置同范文`, value: x.firstBaseline, unit: '磅', source: src('页首基线', x.firstBaseline), check: { metric: 'position', of: part as never, target: x.firstBaseline, tol: 0.6 } })
     if (part === '脚注' && x.size !== undefined) {
       add({ id: 'sample.fn.mark-size', part: '脚注', prop: '字号', slot: 'mark', say: '正文里的脚注标记字号同范文', value: x.size, unit: '磅', source: src('正文脚注标记字号', x.size), check: { metric: 'font-size', of: '脚注', target: x.size, tol: 0.3 } })
       add({ id: 'sample.fn.num-size', part: '脚注', prop: '字号', slot: 'num', say: '脚注前序号字号同范文', value: x.size, unit: '磅', source: src('脚注前序号字号', x.size), check: { metric: 'font-size', of: '脚注', target: x.size, tol: 0.3 } })
@@ -268,9 +327,22 @@ export function sampleItems(s: SampleStats): FormatItem[] {
   if (s.parts['正文']?.firstBaseline !== undefined) add({ id: 'page.top', part: '页边距', prop: '上边距', say: '上边距同范文', value: s.parts['正文']!.firstBaseline!, unit: '磅', source: source('范文满页正文首行基线', body?.lines, s.parts['正文']!.firstBaseline!), check: { metric: 'position', of: '正文', target: s.parts['正文']!.firstBaseline!, tol: 0.6 } })
   if (s.lastBaseline !== undefined) add({ id: 'page.bottom', part: '页边距', prop: '下边距', say: '下边距同范文', value: s.lastBaseline, unit: '磅', source: source('范文满页正文末行基线', body?.lines, s.lastBaseline), check: { metric: 'last-baseline', of: '正文', target: s.lastBaseline, tol: 0.6 } })
   if (s.linesPerPage !== undefined) add({ id: 'body.lines', part: '正文', prop: '数量', say: '每页行数同范文', value: s.linesPerPage, unit: '行', source: source('范文满页正文行数', body?.lines, s.linesPerPage), check: { metric: 'lines-per-page', of: '正文', target: s.linesPerPage, tol: 0 } })
+  if (s.figureNoteOrder) {
+    add({
+      id: 'figure-note.position',
+      part: '图注',
+      prop: '位置',
+      say: s.figureNoteOrder.value === '图名之上' ? '图的资料来源在图名之上（同范文）' : '资料来源置于图名下方（同范文）',
+      value: s.figureNoteOrder.value,
+      unit: '无',
+      source: source('范文中图注与图题的上下顺序', s.figureNoteOrder.above + s.figureNoteOrder.below, s.figureNoteOrder.value),
+    })
+  }
+  const furnitureGapParts = new Set(['页眉', '页码', '页脚'])
   for (const [key, g] of Object.entries(s.gaps)) {
     const [from, to] = key.split('>')
     if (!from || !to) continue
+    if (furnitureGapParts.has(from) || furnitureGapParts.has(to) || g.mode < 0) continue
     const id = `sample.gap.${gapPartId(from!)}-${gapPartId(to!)}`
     const prop = to === '正文' || from === to ? '段后' : '段前'
     add({ id, part: (prop === '段前' ? to : from) as FormatItem['part'], prop, pair: { from: from as FormatItem['part'], to: to as FormatItem['part'] }, say: `${from}和${to}的距离同范文`, value: g.mode, unit: '磅', source: source(`范文${from}到${to}的基线距离`, g.n, g.mode), check: { metric: 'gap', from: from as never, to: to as never, target: g.mode, tol: 0.6 } })
@@ -335,7 +407,7 @@ export function areaPrompt(o: { area: Area; spec: string; stats: string; vocab: 
     '  页眉的内容（part 页眉，prop 内容）：odd:甲,even:乙。甲、乙取 part（这一部分的标题，如章标题）、title（论文题目）、none（不写）或 text:固定文字（如 text:××大学硕士学位论文）；奇偶页一样就只写一个（如 part）。',
     '  页码的页码格式：front:甲,main:乙（front 是摘要、目录这些前置部分，main 是正文和后面的部分），甲、乙取 upper-roman（大写罗马数字）、lower-roman（小写罗马数字）、arabic（阿拉伯数字）。',
     '  声明页的内容（part 声明页，prop 内容，slot 取 original 原创性声明、copyright 著作权使用声明、ai 人工智能工具声明）是那一份声明整页的模板文字，排版器逐行照排：每行写成“种类|文字”，种类取 T 标题、P 正文、H 小标题、K 楷体栏目名、S 签名栏、D 日期栏，行与行之间换行（如“T|学位论文原创性声明”换行“P|本人郑重声明……”换行“S|作者签名：”换行“D|日期：　年　月　日”）。只是记下规范对声明的要求（要签名、要日期、标题叫什么）的，不要用这三个 slot，prop 写“其他”。',
-    '- 位置、线型要的是数（距纸边多远、线多粗）：规范只写了文字说明的（“页码在页脚居中”“页眉线用文武线”“三线表”“英文参考文献中的期刊名和书名用斜体”），prop 写“其他”，value 照抄原话。',
+    '- 位置、线型一般要的是数（距纸边多远、线多粗），但表题、表注、图题、图注的上下相对位置例外（如“居表上方”“置表格左下方”“居图下方”“置图左下方”“图名之下”），prop 写“位置”、unit 写“无”、value 照抄原话；其余只写了文字说明的（“页码在页脚居中”“页眉线用文武线”“三线表”“英文参考文献中的期刊名和书名用斜体”），prop 写“其他”，value 照抄原话。',
     '- 拿不准的：规范对这一项给了两种写法任选、前后两处说得不一样、或者说法含糊得定不下一个值，value 先写你认为最该用的那种，unsure 写一句拿不准在哪；有另一种取法时 altSay、altValue、altUnit 写另一种，altQuote 逐字抄另一种依据的原话（和 quote 是同一句就照抄 quote）。排版员会把这些汇总起来问用户一次。只报会改变排出来的样子的（字号、字体、加粗、对齐、行距、间距、编号和页码的写法这类）；字数、篇数、印刷装订这类排版管不着的不报。拿得准的，这几栏都留空字符串。规范给了一个范围不算拿不准。',
     '- level 只给分级的（如目录的第几级），其余写 0。slot 是同一部位同一属性分几处时的小名，只用小写英文字母、数字、连字符（如 title、label、cn、en），没有就空字符串。',
     '- 规范没写的不要为了补齐而编造；代码会用范文实测和 generic-cn 默认档案补齐。',
@@ -561,6 +633,10 @@ export function deriveCheck(e: Engine, it: FormatItem): FormatItem['check'] | un
   if (it.prop === '对齐' && typeof it.value === 'string' && (e.ALIGNS as readonly string[]).includes(it.value)) return { metric: 'align', of, target: it.value as never }
   if (it.prop === '行距' && it.unit === '磅' && typeof it.value === 'number') return { metric: 'pitch', of, target: it.value, tol: 0.3 }
   if (it.prop === '位置' && it.unit === '磅' && typeof it.value === 'number') return { metric: 'position', of, target: it.value, tol: 0.6 }
+  if (it.prop === '位置' && typeof it.value === 'string' && (of === '表题' || of === '表注' || of === '图题' || of === '图注')) {
+    const parsed = e.parseRelativePlacement(of, it.value, it.say)
+    if (parsed) return { metric: 'order', of, relation: parsed.relation, anchor: parsed.anchor }
+  }
   return undefined
 }
 
@@ -614,8 +690,10 @@ const HEADER_PIECE = /^(part|title|none|text:.+)$/
  * 排版器认固定写法的几种属性（提示词里给了写法）：写得不对，说清楚该怎么写，交回子 agent 返工。
  * 只看写法，不替子 agent 读规范；返工两次还不对的这一条拿掉，用通用做法。
  */
-export function wordingProblem(it: FormatItem): string | undefined {
+export function wordingProblem(it: FormatItem, e?: Pick<Engine, 'itemSizePt'>): string | undefined {
   const v = typeof it.value === 'string' ? it.value.trim() : it.value
+  const lvMismatch = it.source?.kind === 'spec' ? levelSizeMismatchInQuote(e, it, it.source.ref?.quote) : undefined
+  if (lvMismatch) return lvMismatch
   // 数值不合常理的（多半是规范的笔误被照字面读了，如“行距：11.5”）：整本会排不出来，退回去让子 agent 标拿不准
   const n = typeof it.value === 'number' ? it.value : Number.NaN
   if (it.prop === '行距' && ((it.unit === '磅' && n > 60) || (it.unit === '倍' && n > 4)))
@@ -776,6 +854,98 @@ export function mergeAndCheckWithDefaults(e: Engine, byArea: ReadonlyMap<GroupId
     }
     // sample > default，sample > sample 保留先量到的那一条。
   }
+  // 1) 若拆格式子 agent 只把“居表上方正中 / 置表格左下方 / 居图下方的正中 / 置图左下方”拆进了同部位的对齐、字号等项（未单独交 位置），
+  //    从已通过原句核对的同部位规范项自动补齐 source=spec 的相对位置项，确保只帮我查（discountDrafted / honest）不把规范要求当成 default 折掉。
+  // 2) 同时提供了规范文本和范文、规范完全未提图注上下位置而范文量出了罕见的“图名之上”时：默认仍保持“图名之下”并生成冲突供用户选择。
+  const figNotePosKey = '图注|位置|0|'
+  let guardedFigNoteFallback: FormatItem | undefined
+  if (specText.trim().length > 0) {
+    const validSpecItems = candidates
+      .map((c) => c.item)
+      .filter((it) => it.source.kind === 'spec' && quoteFound(it.source.ref.quote, specText))
+    const inferCap = chosen.get('图题|位置|0|')?.item
+    const capParsed = inferCap ? e.parseRelativePlacement('图题', inferCap.value, inferCap.say) : undefined
+    const figCapAbove = capParsed?.relation === 'above' && capParsed.anchor === '图'
+
+    for (const part of ['表题', '表注', '图题', '图注'] as const) {
+      const posKey = `${part}|位置|0|`
+      if (chosen.get(posKey)?.source === 'spec') continue
+      let matchedRef: { clause: string; quote: string } | undefined
+      let matchedParsed: ReturnType<Engine['parseRelativePlacement']>
+      for (const it of validSpecItems) {
+        if (it.part !== part || it.source.kind !== 'spec') continue
+        const p = e.parseRelativePlacement(part, it.say, it.source.ref.quote, { figureCaptionAbove: figCapAbove })
+        if (p) {
+          matchedRef = it.source.ref
+          matchedParsed = p
+          break
+        }
+      }
+      if (!matchedRef || !matchedParsed) continue
+      const stdValue =
+        part === '表题'
+          ? matchedParsed.relation === 'below' ? '表下方' : '表上方'
+          : part === '表注'
+            ? matchedParsed.relation === 'above' ? '表上方' : '表下方'
+            : part === '图题'
+              ? matchedParsed.relation === 'above' ? '图上方' : '图下方'
+              : matchedParsed.ambiguousBelowFigure
+                ? '图名之下'
+                : matchedParsed.relation === 'above'
+                  ? '图名之上'
+                  : '图名之下'
+      const baseDefault = defaultItems.find((it) => keyOf(it) === posKey)
+      const fallbackId =
+        baseDefault?.id ??
+        (part === '表题' ? 'table-caption.position' : part === '表注' ? 'table-note.position' : part === '图题' ? 'figure-caption.position' : 'figure-note.position')
+      const say =
+        part === '图注' && matchedParsed.ambiguousBelowFigure
+          ? '图的资料来源置于图名下方（规范未明写与图名先后）'
+          : baseDefault?.say ?? `${part}置于${stdValue}`
+      const inferredSpecPos: FormatItem = {
+        ...(baseDefault ? structuredClone(baseDefault) : { id: fallbackId, part, prop: '位置', unit: '无', value: stdValue, say, source: { kind: 'spec', ref: matchedRef } }),
+        say,
+        value: stdValue,
+        unit: '无',
+        source: { kind: 'spec', ref: { clause: matchedRef.clause, quote: matchedRef.quote } },
+      }
+      delete inferredSpecPos.check
+      fromAgent.add(inferredSpecPos)
+      const prevSample = sampleItems.find((it) => keyOf(it) === posKey)
+      chosen.set(posKey, { item: inferredSpecPos, source: 'spec' })
+      if (prevSample) collided.push({ spec: inferredSpecPos, sample: prevSample })
+      if (part === '图注' && prevSample?.value === '图名之上') guardedFigNoteFallback = inferredSpecPos
+    }
+
+    const curFigNote = chosen.get(figNotePosKey)
+    const sampleFigNote = sampleItems.find((it) => keyOf(it) === figNotePosKey && it.value === '图名之上')
+    const defaultFigNote = defaultItems.find((it) => keyOf(it) === figNotePosKey && it.value === '图名之下')
+    if (sampleFigNote && defaultFigNote && !guardedFigNoteFallback) {
+      const specNoteItem = validSpecItems.find((it) => it.part === '图注')
+      const specNoteRef = specNoteItem?.source.kind === 'spec' ? specNoteItem.source.ref : undefined
+      guardedFigNoteFallback = {
+        ...structuredClone(defaultFigNote),
+        ...(specNoteRef
+          ? {
+              say: '图的资料来源置于图名下方（规范未明写与图名先后）',
+              source: { kind: 'spec', ref: { clause: specNoteRef.clause, quote: specNoteRef.quote } },
+            }
+          : {}),
+      }
+      if (curFigNote?.source === 'sample' && curFigNote.item === sampleFigNote) {
+        chosen.set(figNotePosKey, { item: guardedFigNoteFallback, source: specNoteRef ? 'spec' : 'default' })
+        conflicts.push({
+          id: guardedFigNoteFallback.id,
+          part: '图注',
+          say: '图的资料来源置于图名下方（规范未明写与图名先后）',
+          spec: '图名之下',
+          sample: '图名之上',
+          clause: specNoteRef?.clause ?? '通行出版规范',
+          quote: specNoteRef?.quote ?? '规范未写明资料来源与图名的上下先后',
+        })
+      }
+    }
+  }
   // “行距：11.5”这类规范原句没有单位，模型很容易把它误读成 11.5 磅。
   // 范文量到的 1.5 倍行距是可执行的排版值；保留冲突供用户查看，但先用
   // sample 作为可排版值，避免一份明显过小的行距把校准页挤成无法对齐的文字层。
@@ -870,8 +1040,18 @@ export function mergeAndCheckWithDefaults(e: Engine, byArea: ReadonlyMap<GroupId
     if (fromAgent.has(it)) droppedItems.push(dropRecord(it, why))
   }
   for (const p of e.validateProfile(profile)) drop(p.id, p.message)
+  // 多级目录或各级标题的字号与规范引文中对应层级的字号错位：既记入 problems 让拆格式子 agent 返工修正，也拦截进 droppedItems 绝不放进 profile.items 混成假通过
   for (const it of mergedItems) {
-    const msg = it.source.kind === 'spec' && !bad.has(it.id) ? wordingProblem(it) : undefined
+    if (it.source?.kind !== 'spec' || bad.has(it.id)) continue
+    const q = it.source.ref?.quote ?? ''
+    const lvMsg = q ? levelSizeMismatchInQuote(e, it, q) : undefined
+    if (lvMsg && quoteFound(q, specText)) {
+      add(it.id, lvMsg)
+      drop(it.id, lvMsg)
+    }
+  }
+  for (const it of mergedItems) {
+    const msg = it.source.kind === 'spec' && !bad.has(it.id) ? wordingProblem(it, e) : undefined
     if (msg) drop(it.id, msg)
   }
   // 行距比字号还小（规范笔误照字面读，如“行距：11.5”读成固定值 11.5 磅而正文小四 12 磅）：行会叠在一起，整本排不出来
@@ -894,12 +1074,27 @@ export function mergeAndCheckWithDefaults(e: Engine, byArea: ReadonlyMap<GroupId
   const fallback = new Map<string, FormatItem>()
   for (const it of defaultItems) fallback.set(keyOf(it), it)
   for (const it of sampleItems) fallback.set(keyOf(it), it)
+  if (guardedFigNoteFallback) fallback.set(figNotePosKey, guardedFigNoteFallback)
   const replacements: FormatItem[] = []
   for (const id of bad) {
     const old = mergedItems.find((it) => it.id === id)
     if (!old) continue
     const repl = fallback.get(keyOf(old))
-    if (repl && (repl.source.kind !== 'spec' || !bad.has(repl.id)) && !replacements.some((it) => keyOf(it) === keyOf(repl)) && !mergedItems.includes(repl)) replacements.push(repl)
+    if (repl && (repl.source.kind !== 'spec' || !bad.has(repl.id)) && !replacements.some((it) => keyOf(it) === keyOf(repl)) && !mergedItems.includes(repl)) {
+      replacements.push(repl)
+      if (repl === guardedFigNoteFallback && !conflicts.some((c) => c.id === repl.id)) {
+        const ref = repl.source.kind === 'spec' ? repl.source.ref : undefined
+        conflicts.push({
+          id: repl.id,
+          part: '图注',
+          say: '图的资料来源置于图名下方（规范未明写与图名先后）',
+          spec: '图名之下',
+          sample: '图名之上',
+          clause: ref?.clause ?? '通行出版规范',
+          quote: ref?.quote ?? '规范未写明资料来源与图名的上下先后',
+        })
+      }
+    }
   }
   let good = mergedItems.filter((it) => !bad.has(it.id)).concat(replacements)
   // 页眉、页码排出来要的几项（字号、位置）：规范项拿掉以后缺了的，从通用档案补

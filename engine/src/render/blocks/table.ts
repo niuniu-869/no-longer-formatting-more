@@ -35,8 +35,22 @@ export const CONT_CLASS = 'nlfm-cont'
 
 /** 续页上表题的文字：{caption} 表题全文，{label} 表的编号（表题开头到编号末尾）。 */
 export function continuedCaption(template: string, caption: string): string {
-  const label = /^\S*?\s*[\dA-Z]+(?:[.．-][\dA-Z]+)*/.exec(caption.trim())?.[0] ?? caption.trim()
-  return template.replace(/\{caption\}/g, caption.trim()).replace(/\{label\}/g, label)
+  const cap = caption.trim()
+  const label = /^(?:表|Table)\s*[\dA-Za-z]+(?:[.．\-－—][\dA-Za-z]+)*/i.exec(cap)?.[0]
+    ?? /^\S*?\s*[\dA-Z]+(?:[.．-][\dA-Z]+)*/.exec(cap)?.[0]
+    ?? cap
+  const tpl = template.trim()
+  if (/\{caption\}|\{label\}/.test(tpl)) {
+    return tpl.replace(/\{caption\}/g, cap).replace(/\{label\}/g, label)
+  }
+  // 规范条文里常直接举例“表1-1（续）”“续表 1.1”“Table 1-1 (continued)”：将示例编号替换为当前表的真实编号，避免张冠李戴
+  const exampleRe = /(?:表|Table)\s*[\dA-Za-z]+(?:[.．\-－—][\dA-Za-z]+)*/i
+  if (exampleRe.test(tpl)) {
+    return tpl.replace(exampleRe, label)
+  }
+  if (/^[（(]?\s*续\s*[）)]?$/.test(tpl)) return `${label}${tpl}`
+  if (/^续表$/.test(tpl)) return `续${label}`
+  return `${label}（续）`
 }
 
 /** Word 表格单元格默认的左右边距。 */
@@ -159,11 +173,16 @@ export function autoWidths(b: Table, size: number, avail: number): number[] | un
     for (const c of r) {
       const span = c.colspan ?? 1
       if (span === 1) {
-        let w = 0
-        for (const ch of inlineText(c.content)) w += /[\u0000-ɏ]/.test(ch) ? 0.5 : 1
+        const lines = inlineText(c.content).split('\n')
+        let maxW = 0
+        for (const line of lines) {
+          let w = 0
+          for (const ch of line) w += /[\u0000-\u024f]/.test(ch) ? 0.58 : 1
+          if (w > maxW) maxW = w
+        }
         // 格子里的图片：按图片的显示宽度
         const img = Math.max(0, ...c.content.map((x) => (x.t === 'image' ? (inlineImageSize(x)?.width ?? 0) : 0)))
-        need[k] = Math.max(need[k]!, w * size + 2 * CELL_PAD, img ? img + 2 * CELL_PAD : 0)
+        need[k] = Math.max(need[k]!, maxW * size + 2 * CELL_PAD + 1.5, img ? img + 2 * CELL_PAD : 0)
       }
       k += span
     }
@@ -171,10 +190,15 @@ export function autoWidths(b: Table, size: number, avail: number): number[] | un
   const total = need.reduce((a, x) => a + x, 0)
   if (total <= avail || !total) return need.map((x) => x || 1)
   const fair = avail / ncol
-  const short = need.map((x) => x <= fair)
-  const rest = avail - need.reduce((a, x, i) => a + (short[i] ? x : 0), 0)
-  const long = need.reduce((a, x, i) => a + (short[i] ? 0 : x), 0)
-  return need.map((x, i) => (short[i] ? x : (rest * x) / long))
+  // 短列与数值/单位列（如“−1355.8 ± 126”“1000 元/月/人”）优先给足不折行宽度，避免窄列被挤成单字折行
+  const shortCap = Math.min(avail * 0.28, fair * 1.35)
+  const short = need.map((x) => x <= shortCap)
+  const shortSum = need.reduce((a, x, i) => a + (short[i] ? x : 0), 0)
+  const useShort = shortSum <= avail * 0.75 ? short : need.map((x) => x <= fair)
+  const rest = avail - need.reduce((a, x, i) => a + (useShort[i] ? x : 0), 0)
+  const long = need.reduce((a, x, i) => a + (useShort[i] ? 0 : x), 0)
+  if (!(long > 0)) return need.map((x) => (x / total) * avail)
+  return need.map((x, i) => (useShort[i] ? x : (rest * x) / long))
 }
 
 function colgroup(widths: readonly number[]): string {

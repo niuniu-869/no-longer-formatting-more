@@ -2,14 +2,14 @@ import { type Doc, type PartKind } from '../model.ts'
 import { findItem, type Profile } from '../profile.ts'
 
 export interface NumberingChange {
-  kind: 'heading-number' | 'static-toc'
+  kind: 'heading-number' | 'static-toc' | 'runhead-punct' | 'ref-number' | 'citation-style' | 'caption-number' | 'cross-ref' | 'manuscript-fix'
   id: string
   from: string
   to: string
   reason: string
 }
 
-interface HeadingStyle {
+export interface HeadingStyle {
   /** 模板中的编号深度和写法；values 是原稿保留下来的数字路径。 */
   format: (values: readonly number[]) => string
   depth: number
@@ -17,11 +17,15 @@ interface HeadingStyle {
 
 const CN_DIGITS = '〇一二三四五六七八九'
 
-function chinese(n: number): string {
+export function toChineseNumeral(n: number): string {
   if (n < 10) return CN_DIGITS[n] ?? String(n)
   if (n < 20) return n === 10 ? '十' : `十${CN_DIGITS[n - 10]}`
   if (n < 100) return `${CN_DIGITS[Math.floor(n / 10)]}十${n % 10 ? CN_DIGITS[n % 10] : ''}`
   return String(n)
+}
+
+function chinese(n: number): string {
+  return toChineseNumeral(n)
 }
 
 function styleFor(part: PartNameForHeading, value: unknown): HeadingStyle | undefined {
@@ -61,7 +65,7 @@ function styleFor(part: PartNameForHeading, value: unknown): HeadingStyle | unde
 
 type PartNameForHeading = '一级标题' | '二级标题' | '三级标题' | '四级标题'
 
-function headingStyle(profile: Profile, level: 1 | 2 | 3 | 4): HeadingStyle | undefined {
+export function headingStyle(profile: Profile, level: 1 | 2 | 3 | 4): HeadingStyle | undefined {
   const part = (['', '一级标题', '二级标题', '三级标题', '四级标题'] as const)[level]
   const item = findItem(profile, part, '编号格式')
   if (item) return styleFor(part, item.value)
@@ -127,7 +131,7 @@ function chineseNumber(s: string): number | undefined {
 }
 
 /** 把标题开头的常见编号写法读成数字路径；读不懂的标签保持原样。 */
-function labelValues(label: string | undefined): number[] | undefined {
+export function labelValues(label: string | undefined): number[] | undefined {
   if (!label) return undefined
   const s = label.replace(/[\s　]+/g, '')
   const chapter = /^第([一二三四五六七八九十百零〇两\d]+)章/.exec(s)
@@ -139,6 +143,11 @@ function labelValues(label: string | undefined): number[] | undefined {
   if (wrapped) {
     const n = /^\d+$/.test(wrapped[1]!) ? Number(wrapped[1]) : chineseNumber(wrapped[1]!)
     return n === undefined ? undefined : [n]
+  }
+  const alphanum = /^(\d{1,2})[.．]([A-Z])((?:[.．]\d+)*)$/.exec(s)
+  if (alphanum) {
+    const tail = alphanum[3] ? alphanum[3].slice(1).split(/[.．]/).map(Number) : []
+    return [Number(alphanum[1]), alphanum[2]!.charCodeAt(0) - 64, ...tail]
   }
   const dotted = /^(\d+(?:[.．]\d+)*)/.exec(s)
   if (dotted) return dotted[1]!.split(/[.．]/).map(Number)
@@ -157,15 +166,53 @@ function samePrefix(a: readonly number[], b: readonly number[]): boolean {
   return a.slice(0, -1).every((n, i) => n === b[i])
 }
 
+function refNumberStyle(profile: Profile): { fmt: (n: number) => string; itemId: string } | undefined {
+  const it = findItem(profile, '参考文献', '编号格式')
+  if (!it) return undefined
+  const raw = `${typeof it.value === 'string' ? it.value : ''} ${it.say ?? ''}`.trim()
+  if (!raw) return undefined
+  if (/［\s*1\s*］|全角方括号/.test(raw)) return { fmt: (n) => `［${n}］`, itemId: it.id }
+  if (/\[\s*\d*\s*\]|方括号|中括号/.test(raw)) return { fmt: (n) => `[${n}]`, itemId: it.id }
+  if (/（\s*1\s*）/.test(raw)) return { fmt: (n) => `（${n}）`, itemId: it.id }
+  if (/\(\s*1\s*\)|圆括号/.test(raw)) return { fmt: (n) => `(${n})`, itemId: it.id }
+  if (/^1[.．]$/.test(String(it.value ?? '').trim())) {
+    const dot = String(it.value).includes('．') ? '．' : '.'
+    return { fmt: (n) => `${n}${dot}`, itemId: it.id }
+  }
+  return undefined
+}
+
 /** Apply profile spelling while retaining the source heading number values. */
-export function applyProfileNumbering(doc: Doc, profile: Profile): { doc: Doc; changes: NumberingChange[]; warnings: string[] } {
+export function applyProfileNumbering(doc: Doc, profile: Profile): { doc: Doc; changes: NumberingChange[]; warnings: string[]; usedItemIds?: string[] } {
   const styles = [undefined, headingStyle(profile, 1), headingStyle(profile, 2), headingStyle(profile, 3), headingStyle(profile, 4)] as const
+  const hasUnlabeledRefs = doc.parts.some((p) => {
+    if (p.kind !== 'references') return false
+    const refs = p.blocks.filter((b) => b.kind === 'ref')
+    return refs.length > 0 && refs.every((b) => !b.label?.trim())
+  })
+  const refStyle = hasUnlabeledRefs ? refNumberStyle(profile) : undefined
+  const usedItemIds: string[] = []
   const changes: NumberingChange[] = []
   const anomalies: string[] = []
   const lastByLevel = new Map<number, { values: number[]; label: string }>()
   const counts = [0, 0, 0, 0, 0]
   let anyPartChanged = false
   const parts = doc.parts.map((part) => {
+    if (part.kind === 'references' && refStyle) {
+      const refs = part.blocks.filter((b) => b.kind === 'ref')
+      if (refs.length > 0 && refs.every((b) => !b.label?.trim())) {
+        if (!usedItemIds.includes(refStyle.itemId)) usedItemIds.push(refStyle.itemId)
+        let refIdx = 0
+        const nextBlocks = part.blocks.map((block) => {
+          if (block.kind !== 'ref') return block
+          const next = refStyle.fmt(++refIdx)
+          changes.push({ kind: 'ref-number', id: block.id, from: '', to: next, reason: '规范要求参考文献带序号，已为无序号文献条目按原顺序补齐序号' })
+          return { ...block, label: next }
+        })
+        anyPartChanged = true
+        return { ...part, blocks: nextBlocks }
+      }
+    }
     if (!shouldNumber(part.kind)) return part
     let blockChanged = false
     const blocks = part.blocks.map((block) => {
@@ -202,5 +249,5 @@ export function applyProfileNumbering(doc: Doc, profile: Profile): { doc: Doc; c
     return { ...part, blocks }
   })
   const warnings = anomalies.length ? [`原稿标题编号有跳号、重复或不连续，已保留原样：${anomalies.join('、')}`] : []
-  return { doc: anyPartChanged ? { ...doc, parts } : doc, changes, warnings }
+  return { doc: anyPartChanged ? { ...doc, parts } : doc, changes, warnings, ...(usedItemIds.length ? { usedItemIds } : {}) }
 }

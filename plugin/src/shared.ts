@@ -255,6 +255,26 @@ export interface CoverState {
   fields: CoverField[]
 }
 
+/** 论文缺失提交项快速补录与非正式符号一键清理状态（P23）。 */
+export interface QuickFixState {
+  missingTitleEn?: boolean
+  missingAbstractEn?: boolean
+  titleEn?: string
+  abstractEn?: string
+  keywordsEn?: string
+  keywordsZh?: {
+    current: string
+    count: number
+    max: number
+    suggested?: string
+  }
+  emoji?: {
+    count: number
+    symbols: string[]
+    cleaned?: boolean
+  }
+}
+
 /** 要用户定的事。 */
 export interface AskOption {
   id: string
@@ -334,6 +354,8 @@ export interface SessionState {
   output?: Output
   /** 封面栏目（排过版以后才有；只帮我查没有）。 */
   cover?: CoverState
+  /** 缺失提交项补录与非正式符号清理项（排过版以后才有；只帮我查没有）。 */
+  quickFix?: QuickFixState
   asks: Ask[]
   /** 卡住了：一句话说清哪一步、为什么（面板顶上显示）。 */
   error?: string
@@ -356,6 +378,7 @@ export type StateFields = Partial<Pick<SessionState, 'step' | 'paper' | 'profile
   error?: string | null
   activeStage?: ActiveStage | null
   turnError?: TurnFailure | null
+  quickFix?: QuickFixState | null
 }
 
 /** 只帮我查统一统计口径（C-05）：保证 specPass + stdPass === passTotal 且 specPass + stdPass + fail + unmeasured === total。 */

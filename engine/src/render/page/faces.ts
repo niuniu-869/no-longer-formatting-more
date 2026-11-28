@@ -2,7 +2,7 @@
 // 放进同一份 CSS 也不会撞名。西文字体只管 ASCII、拉丁、希腊字母，范围和 css.ts 一致。
 
 import { pathToFileURL } from 'node:url'
-import { FONT_ALIASES, fontFileForPdf, type FontTable } from '../../fonts.ts'
+import { boldFaceFileForPdf, FONT_ALIASES, fontFileForPdf, type FontTable } from '../../fonts.ts'
 import { aliasFaces, fallbackFonts } from '../glyphs.ts'
 
 const LATIN_RANGE = 'U+0020-007E, U+00A0-00B6, U+00B8-024F, U+0370-03FF'
@@ -27,11 +27,15 @@ export class Faces {
     const fam = `${this.prefix}${this.faces.size}`
     const range = latin ? `;unicode-range:${LATIN_RANGE}` : ''
     const face = (file: string, weight: number, style: string) =>
-      `@font-face{font-family:${fam};src:url("${pathToFileURL(fontFileForPdf(file)).href}");font-weight:${weight};font-style:${style}${range}}`
-    this.css.push(face(files.regular, 400, 'normal'))
-    if (files.bold) this.css.push(face(files.bold, 700, 'normal'))
-    if (files.italic) this.css.push(face(files.italic, 400, 'italic'))
-    if (files.boldItalic) this.css.push(face(files.boldItalic, 700, 'italic'))
+      `@font-face{font-family:${fam};src:url("${pathToFileURL(file).href}");font-weight:${weight};font-style:${style}${range}}`
+    const regFile = fontFileForPdf(files.regular)
+    const boldFile = boldFaceFileForPdf(files)
+    const italicFile = files.italic ? fontFileForPdf(files.italic) : undefined
+    const boldItalicFile = files.boldItalic ? fontFileForPdf(files.boldItalic) : undefined
+    this.css.push(face(regFile, 400, 'normal'))
+    if (boldFile) this.css.push(face(boldFile, 700, 'normal'))
+    if (italicFile) this.css.push(face(italicFile, 400, 'italic'))
+    if (boldItalicFile) this.css.push(face(boldItalicFile, 700, 'italic'))
     this.faces.set(key, fam)
     return fam
   }

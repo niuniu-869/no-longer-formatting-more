@@ -20,20 +20,22 @@ import { freshRound, roundText } from './rounds.ts'
 import { dropShadowedDefaults, fillMissing, geometryProblems, itemLine, layoutProblem, numberingRepair, profileDiff, relatedItems, repairGeometry, repairLayout, substituteMissingFonts, tidyFontNames, wordScriptSize } from './buildfix.ts'
 import { AREAS, areaOfPart, areaPrompt, areaSchema, type Conflict, conflictAsk, dedupeAsks, deriveCheck, type Flat, measureSample, mergeAndCheckWithDefaults, numberSpec, sampleItems, statsText, type Unsure, unsureAsk, wordingProblem } from './formatting.ts'
 import { applyCoverValues, coverForModel, coverState, mergeCoverFile, readCoverFile, titleCandidate, titleFromFirstChapterHeading } from './cover.ts'
+import { applyQuickFixToState, mergeQuickFixFile, type QuickFixPatch, readQuickFixFile } from './quickfix.ts'
 import type { GroupId } from './groups.ts'
 import { ALL_PARTS, evidenceProblem, hasFormatTerm, mentionsPart, partEvidence, relevantParagraphs } from './evidence.ts'
 import { type DroppedItem, type Normalized, typesetKeyTable } from './normalize.ts'
 import { remeasureFlat } from './remeasure.ts'
 import { readWordTemplate, type WordSectionSpan, wordSectionSpans } from './template.ts'
-import { type DocxSection, judgeParagraphStyles, judgeSections, type SectionVerdict } from './wordcheck.ts'
+import { buildSpecSupplementAsk, type DanglingSpecReport, detectDanglingSpecReferences, SPEC_SUPPLEMENT_ASK_ID } from './search-format.ts'
+import { auditWordRunInHeadings, type DocxSection, judgeParagraphStyles, judgeSections, type SectionVerdict } from './wordcheck.ts'
 import { coverGuard } from './coverguard.ts'
-import { fixFontFamilies, fontFixText, sanitizeCustomCssUnits } from './cssfonts.ts'
+import { fixFontFamilies, fontFixText, sanitizeCustomCssUnits, sanitizeCustomHtmlUnits } from './cssfonts.ts'
 import { type Preflight, preflight } from './preflight.ts'
 import { classify, type Honest, reviewLines } from './honest.ts'
 import { docxSpecText, fileSha, type FormatFileRecord, htmlText } from './inputs.ts'
 import { applyUserEditsFile, userEditsDigest } from './useredit.ts'
 import { type EngineLeftOut, leftOutBlocks, leftOutForModel, missedNotes, noQuotes, panelWarnings, reviewForModel, reviewNotes } from './notes.ts'
-import { type Ask, formatCheckSummaryLine, type Mode, type Output, type PaperPart, type Round, type RoundId, type SelfTestResult, type SessionState, type Slip, type StatePatch, summarizeCheckCounts } from './shared.ts'
+import { type Ask, formatCheckSummaryLine, type Mode, type Output, type PaperPart, type QuickFixState, type Round, type RoundId, type SelfTestResult, type SessionState, type Slip, type StatePatch, summarizeCheckCounts } from './shared.ts'
 import { type FanoutTask, MAX_LOOP_ROUNDS, MAX_PARALLEL, MAX_TOOL_CALL_MS, MIN_FIX_MS, MIN_LOOP_MS, MODEL_RESERVE_MS, remainingBudget, STEP_BUDGET_MS, TOTAL_BUDGET_MS } from './workflow.ts'
 import type { AgentRun, Fanout, FanoutHooks, FanoutOptions, FanoutOutcome } from './fanout.ts'
 
@@ -42,6 +44,15 @@ export type { AgentRun, Fanout, FanoutHooks, FanoutOptions, FanoutOutcome }
 
 /** 第一轮按交来的规范、范文拆出的档案的 id（formatting.ts 的 mergeAndCheckWithDefaults）。 */
 export const DRAFTED_PROFILE = 'from-spec'
+
+/** 正文频繁使用“段首加粗短词接排起段”时询问用户升格或保留原稿的 Ask id。 */
+export const RUNHEAD_ASK_ID = 'struct-runhead'
+
+/** 正文使用著者-出版年引文而规范要求顺序编码（或叙述体引文缺括号年份）时的受控转换 Ask id。 */
+export const CITATION_ASK_ID = 'struct-citations'
+
+/** 正文标题或图表存在混合/含字母编号时的受控统一 Ask id。 */
+export const UNIFY_NUM_ASK_ID = 'struct-numbering'
 
 /** 认范文、认 PDF 的行时借用的参照档案：只为认出哪行是什么，数值全从范文里量。不是给用户选的格式，用户的格式没有默认值。 */
 export const REFERENCE_PROFILE = 'generic-cn'
@@ -532,13 +543,21 @@ async function writeStageJson(w: Work, name: string, value: unknown): Promise<st
   return file
 }
 
-async function formatCacheKey(spec?: string, sample?: string): Promise<string> {
+async function formatCacheKey(spec?: string, sample?: string, companionFiles?: readonly CompanionFile[]): Promise<string> {
   const h = createHash('sha256')
   // 按文件内容（加扩展名）算：同一份规范换了路径、换了文件名也命中
   for (const [role, file] of [['spec', spec], ['sample', sample]] as const) {
     if (!file) continue
     h.update(`${role}:${path.extname(file).toLowerCase()}:`)
     try { h.update(await fs.readFile(file)) } catch { h.update(file) }
+  }
+  if (companionFiles?.length) {
+    const primary = new Set([spec, sample].filter((x): x is string => Boolean(x)).map((x) => path.resolve(x)))
+    const extras = companionFiles.filter((c) => c.path && !primary.has(path.resolve(c.path)))
+    for (const c of extras) {
+      h.update(`companion:${path.extname(c.path).toLowerCase()}:`)
+      try { h.update(await fs.readFile(c.path)) } catch { h.update(c.path) }
+    }
   }
   return h.digest('hex')
 }
@@ -728,7 +747,16 @@ export async function readPaper(w: Work, input: PaperInput) {
         freshRound('content', sections.length, sections.map((s) => ({ id: s.id, label: s.title, status: 'waiting' }))),
         freshRound('verify', current.profile.items.length),
       ],
-      asks: [],
+      asks:
+        format.status === 'skipped' || format.status === 'done' || format.status === 'running'
+          ? current.asks.filter(
+              (a) =>
+                a.id === 'confirm-searched-spec' ||
+                a.id === SPEC_SUPPLEMENT_ASK_ID ||
+                a.id.startsWith('fmt-') ||
+                a.id.startsWith('unsure-'),
+            )
+          : [],
       error: null,
     },
   })
@@ -833,13 +861,26 @@ export async function readPaper(w: Work, input: PaperInput) {
 
 // ---------------------------------------------------------------- 定格式
 
-/** 规范、范文（宿主路径和调用方交的原名）。 */
-export interface FormatFiles { spec?: string; sample?: string; specName?: string; sampleName?: string }
+/** 配套原件（多附件检索包或同时上传的规范/模板/封面声明文件）。 */
+export interface CompanionFile {
+  path: string
+  name: string
+}
 
-/** 只留下有值的规范、范文字段（传给拆格式）。 */
+/** 规范、范文及多份配套文件（宿主路径和调用方交的原名）。 */
+export interface FormatFiles {
+  spec?: string
+  sample?: string
+  specName?: string
+  sampleName?: string
+  companionFiles?: CompanionFile[]
+}
+
+/** 只留下有值的规范、范文与配套文件字段（传给拆格式）。 */
 const formatFiles = (o: FormatFiles): FormatFiles => ({
   ...(o.spec ? { spec: o.spec, ...(o.specName ? { specName: o.specName } : {}) } : {}),
   ...(o.sample ? { sample: o.sample, ...(o.sampleName ? { sampleName: o.sampleName } : {}) } : {}),
+  ...(o.companionFiles?.length ? { companionFiles: o.companionFiles } : {}),
 })
 
 export async function chooseFormat(w: Work, opts: { profile?: string; input?: PaperInput; startedAt?: number; deadline?: number; background?: boolean; startAfter?: Promise<void> } & FormatFiles = {}) {
@@ -873,8 +914,16 @@ export async function chooseFormat(w: Work, opts: { profile?: string; input?: Pa
 }
 
 /** 会话里用的档案：定格式时存下的；还没定就用内置档案。 */
-/** 第一轮的材料：合并要用的东西（规范原文、子 agent 交的格式项、范文实测项）。 */
-interface FormatInput { specText: string; got: [GroupId, Flat[]][]; sample: Profile['items']; /** 规范文件的路径（封面设计用，P14）。 */ specFile?: string }
+/** 第一轮的材料：合并要用的东西（规范原文、子 agent 交的格式项、范文实测项、规范路径与配套原件列表）。 */
+export interface FormatInput {
+  specText: string
+  got: [GroupId, Flat[]][]
+  sample: Profile['items']
+  /** 规范文件的路径（封面设计用，P14）。 */
+  specFile?: string
+  /** 多份配套文件原件（封面模板、声明页、Word论文模板，P22）。 */
+  companionFiles?: CompanionFile[]
+}
 
 /** 用户对“规范这里拿不准”选了另一种取法：交回来的那一条换成另一种，整份重新合并、换算（行距换了，版心、段距都跟着变）。 */
 async function redraftWithChoices(w: Work, e: Engine, saved: Profile): Promise<Profile> {
@@ -903,14 +952,16 @@ async function profileOf(w: Work): Promise<Profile> {
   let saved = await load<Profile>(w, FILES.profile)
   if (saved?.id === DRAFTED_PROFILE) saved = await redraftWithChoices(w, await engine(), saved)
   if (saved) {
-    // 第一轮的分歧：用户选了“按范文”的换成范文的值（量法的目标跟着换）
+    // 第一轮的分歧：用户选了“按范文”的换成范文的值（量法的目标跟着换）；从“按范文”改回“按规范”的还原为规范值
     const rec = await load<FormatRecord>(w, FILES.format)
     for (const c of rec?.conflicts ?? []) {
       const chosen = w.state.get().asks.find((a) => a.id === `fmt-${c.id}` || (a.id.startsWith('fmt-') && a.items?.includes(c.id)))?.chosen
       const it = saved.items.find((x) => x.id === c.id)
-      if (chosen !== 'sample' || !it) continue
-      it.value = c.sample
-      if (it.check && 'target' in it.check && typeof c.sample === typeof it.check.target) (it.check as { target: unknown }).target = c.sample
+      if (!it || (chosen !== 'sample' && chosen !== 'spec')) continue
+      const targetVal = chosen === 'sample' ? c.sample : c.spec
+      it.value = targetVal
+      if (it.prop === '位置' && typeof targetVal === 'string') delete it.check
+      else if (it.check && 'target' in it.check && typeof targetVal === typeof it.check.target) (it.check as { target: unknown }).target = targetVal
     }
     saved = await applyUserEditsFile(await engine(), w.dir, saved)
     return saved
@@ -972,6 +1023,8 @@ export interface FormatRecord {
   /** 代码从 Word 模板、Word 范文读出了几项，读的时候的说明。 */
   template?: number
   templateNotes?: string[]
+  /** 单份规范引用了未随附的外部配套附件（封面格式模板、声明全文、页边距模板）时的检测记录（P22）。 */
+  danglingRefs?: DanglingSpecReport
 }
 
 /** 一个部位的经过。delivered：交了合格的格式项，或说明了规范没写这个部位（带原话）。 */
@@ -1129,7 +1182,7 @@ async function readSpecPages(e: Engine, file: string): Promise<{ text: string; p
  * 八个部位都交了（合格的格式项，或说明规范没写这个部位并抄了原话）才算拆完（ok）；做不完的照样合并成档案往下排，
  * 但 ok 为 false，没交的部位列在 unprovidedAreas，这些部位按范文实测和通行做法排。拆完的才进缓存。
  */
-export async function draftFormat(w: Work, opts: { spec?: string; sample?: string; specName?: string; sampleName?: string; startedAt?: number; deadline?: number; background?: boolean; startAfter?: Promise<void> }) {
+export async function draftFormat(w: Work, opts: { spec?: string; sample?: string; specName?: string; sampleName?: string; companionFiles?: CompanionFile[]; startedAt?: number; deadline?: number; background?: boolean; startAfter?: Promise<void> }) {
   if (!opts.spec && !opts.sample) throw new Error('拆格式要学校的规范文档或范文，两样至少一样')
   const e = await engine()
   const t0 = Date.now()
@@ -1138,7 +1191,15 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
     ...(opts.spec ? { spec: opts.specName ?? path.basename(opts.spec), specSha256: await fileSha(opts.spec) } : {}),
     ...(opts.sample ? { sample: opts.sampleName ?? path.basename(opts.sample), sampleSha256: await fileSha(opts.sample) } : {}),
   }
-  const cacheKey = await formatCacheKey(opts.spec, opts.sample)
+  const hasExtraCompanions = Boolean(opts.sample || (opts.companionFiles && opts.companionFiles.length > 1))
+  const syncDanglingSpecAsk = (dangling: DanglingSpecReport | undefined) => {
+    if (dangling?.hasDangling && !hasExtraCompanions) {
+      setAsks(w, SPEC_SUPPLEMENT_ASK_ID, [buildSpecSupplementAsk(files.spec, dangling)])
+    } else {
+      setAsks(w, SPEC_SUPPLEMENT_ASK_ID, [])
+    }
+  }
+  const cacheKey = await formatCacheKey(opts.spec, opts.sample, opts.companionFiles)
   const cacheRoot = w.cacheDir ?? path.join(w.dir, '.format-cache')
   const cacheFile = path.join(cacheRoot, cacheKey, 'result.json')
   await stageSamplePdfCopy(w, opts.sample)
@@ -1147,14 +1208,27 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
       const cached = JSON.parse(await fs.readFile(cacheFile, 'utf8')) as { profile: Profile; record: FormatRecord; input: FormatInput }
       // 只复用拆完了的（以前的版本可能存了没拆完的）
       if (cached.record.ok === false) throw new Error('缓存里这份没拆完，重拆')
+      const cachedDangling = cached.record.danglingRefs
+        ?? (opts.spec && cached.input?.specText
+          ? detectDanglingSpecReferences(cached.input.specText, {
+              specName: files.spec,
+              hasSampleOrTemplate: hasExtraCompanions || Boolean(cached.record.template),
+              hasMarginsInTemplate: cached.profile.items.some((it) => it.part === '页边距' && it.source.kind !== 'default'),
+            })
+          : undefined)
       await save(w, FILES.profile, cached.profile)
-      await save(w, FILES.format, { ...cached.record, ...files, cacheKey, reused: true, ms: Date.now() - t0 })
+      await save(w, FILES.format, { ...cached.record, ...files, ...(cachedDangling ? { danglingRefs: cachedDangling } : {}), cacheKey, reused: true, ms: Date.now() - t0 })
       await noteStepMs(w, 'format', Date.now() - t0)
-      await save(w, FILES.formatInput, { ...cached.input, ...(opts.spec ? { specFile: opts.spec } : {}) })
+      await save(w, FILES.formatInput, {
+        ...cached.input,
+        ...(opts.spec ? { specFile: opts.spec } : {}),
+        ...(opts.companionFiles?.length ? { companionFiles: opts.companionFiles } : {}),
+      })
       w.state.apply({ op: 'set', fields: { profile: { id: cached.profile.id, name: cached.profile.name, items: cached.profile.items } } })
       setRounds(w, (r) => (r.id === 'format' ? { ...r, status: 'skipped', endedAt: Date.now(), about: `${r.about}；复用了缓存` } : r.id === 'verify' ? { ...r, ...roundText('verify', cached.profile.items.length) } : r))
       setAsks(w, 'fmt-', dedupeAsks((cached.record.conflicts ?? []).map(conflictAsk)))
       setAsks(w, 'unsure-', dedupeAsks((cached.record.unsure ?? []).filter((u) => u.alt).map(unsureAsk)))
+      syncDanglingSpecAsk(cachedDangling)
       await pruneIrrelevantAsks(w)
       return { profile: cached.profile.id, name: cached.profile.name, items: cached.profile.items.length, sources: cached.record.sources ?? {}, round1: 'reused' as const, reusedCache: true, cacheKey, reworks: 0, ok: true, unprovidedAreas: cached.record.unprovidedAreas ?? [], ms: Date.now() - t0, summary: `复用了缓存：共 ${cached.profile.items.length} 项格式。` }
     } catch { /* 没缓存，正常拆分 */ }
@@ -1192,25 +1266,46 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
   // 部位特别多的部位组拆成几份，各派一个子 agent（formatUnits）；一份的提示、schema、范文数值都只含它那几个部位
   const units = formatUnits()
   const unitArea = (u: FormatUnit) => ({ ...u.area, label: u.label, parts: [...u.parts] })
-  // 规范是 Word 模板、范文是 Word 时，代码读节设置、正文和各级标题的格式、页眉文字（P14：A1 盲审有一所的模板 pgMar 35/32 毫米没读，用了通行做法还判“通过”）
+  // 规范是 Word 模板、范文是 Word 或存在多份配套 Word 原件时，代码读节设置、正文和各级标题的格式、页眉文字（P14 / P22）
   const template: Flat[] = []
   const templateNotes: string[] = []
   const templateSummary: string[] = []
-  for (const [file, name] of [[opts.spec, files.spec], [opts.sample, files.sample]] as const) {
-    if (!file || !name || !/\.(docx|doc)$/i.test(file)) continue
+  const seenTemplatePaths = new Set<string>()
+  const templateCandidates: (readonly [string | undefined, string | undefined])[] = [
+    [opts.spec, files.spec],
+    [opts.sample, files.sample],
+    ...(opts.companionFiles ?? []).map((c) => [c.path, c.name] as const),
+  ]
+  for (const [fPath, fName] of templateCandidates) {
+    if (!fPath || !fName || !/\.(docx|doc)$/i.test(fPath)) continue
+    const absPath = path.resolve(fPath)
+    if (seenTemplatePaths.has(absPath)) continue
+    seenTemplatePaths.add(absPath)
     try {
-      const ooxmlFile = /\.doc$/i.test(file) && typeof (e as { ensureDocAsDocx?: (f: string) => string | undefined }).ensureDocAsDocx === 'function'
-        ? (e as { ensureDocAsDocx: (f: string) => string | undefined }).ensureDocAsDocx(file)
-        : file
-      if (!ooxmlFile) continue
-      const t = readWordTemplate(e, ooxmlFile, name)
-      template.push(...t.items.filter((x) => !template.some((y) => y.part === x.part && y.prop === x.prop && (y.slot ?? '') === (x.slot ?? '') && y.level === x.level)))
+      const t = readWordTemplate(e, fPath, fName)
+      template.push(
+        ...t.items.filter(
+          (x) =>
+            !template.some(
+              (y) =>
+                y.id === x.id ||
+                (y.part === x.part && y.prop === x.prop && (y.slot ?? '') === (x.slot ?? '') && y.level === x.level),
+            ),
+        ),
+      )
       templateNotes.push(...t.notes)
-      if (t.summary.trim()) templateSummary.push(`${name}：${t.summary}`)
+      if (t.summary.trim()) templateSummary.push(`${fName}：${t.summary}`)
     } catch (err) {
-      templateNotes.push(`${name} 读不了：${err instanceof Error ? err.message : String(err)}`)
+      templateNotes.push(`${fName} 读不了：${err instanceof Error ? err.message : String(err)}`)
     }
   }
+  const danglingRefs = opts.spec
+    ? detectDanglingSpecReferences(specText, {
+        specName: files.spec,
+        hasSampleOrTemplate: hasExtraCompanions || template.length > 0,
+        hasMarginsInTemplate: template.some((x) => x.part === '页边距'),
+      })
+    : undefined
   const specDocx = !!opts.spec && /\.(docx|doc)$/i.test(opts.spec)
   const specPdf = !!opts.spec && /\.pdf$/i.test(opts.spec)
   const how = [
@@ -1582,6 +1677,7 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
       ...(opts.spec ? { specFile: opts.spec } : {}),
       ...(template.length ? { template: template.length } : {}),
       ...(templateNotes.length ? { templateNotes } : {}),
+      ...(danglingRefs ? { danglingRefs } : {}),
       budgetMs: deadline - t0, deadline, agentSpanMs, ms: Date.now() - t0,
       ...(background ? { background: true, returnedAt } : {}),
       ...(cancelWhy ? { cancelled: cancelWhy } : {}),
@@ -1589,18 +1685,26 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
     }
     if (w.agentic) await noteStepMs(w, 'format', rec.ms)
     await save(w, FILES.format, rec)
-    await save(w, FILES.formatInput, { specText, got: [...got.entries()], sample: measured, ...(opts.spec ? { specFile: opts.spec } : {}) } satisfies FormatInput)
+    const fmtInputPayload: FormatInput = {
+      specText,
+      got: [...got.entries()],
+      sample: measured,
+      ...(opts.spec ? { specFile: opts.spec } : {}),
+      ...(opts.companionFiles?.length ? { companionFiles: opts.companionFiles } : {}),
+    }
+    await save(w, FILES.formatInput, fmtInputPayload)
     // 拆完了的才进缓存：没拆完的下次重拆，不把一份缺部位的格式当成“拆过了”
     // 有拒收的照样进缓存（P15 续：同一份规范的只帮我查又拆一遍、又排查一遍，准备段多花 5 分钟；内容审核对同一段文字的结果不变）。
     // 拒收的段、只因拒收没拆的部位记在缓存的 record.rejected 里，复用时交付说明、“需要你复核”照样写明
     if (w.agentic && formatOk) {
       await fs.mkdir(path.dirname(cacheFile), { recursive: true })
-      await fs.writeFile(cacheFile, `${JSON.stringify({ profile, record: rec, input: { specText, got: [...got.entries()], sample: measured } }, null, 2)}\n`)
+      await fs.writeFile(cacheFile, `${JSON.stringify({ profile, record: rec, input: fmtInputPayload }, null, 2)}\n`)
     }
     if (!background) w.state.apply({ op: 'set', fields: { profile: { id: profile.id, name: profile.name, items: profile.items } } })
     setRounds(w, (r) => (r.id === 'format' ? { ...r, status: 'done', endedAt: Date.now() } : r.id === 'verify' ? { ...r, ...roundText('verify', profile.items.length) } : r))
     setAsks(w, 'fmt-', dedupeAsks(merged.conflicts.map(conflictAsk)))
     setAsks(w, 'unsure-', dedupeAsks(merged.unsure.filter((u) => u.alt).map(unsureAsk)))
+    syncDanglingSpecAsk(danglingRefs)
     await pruneIrrelevantAsks(w)
     const notes = merged.unsure.filter((u) => !u.alt)
     return {
@@ -1625,9 +1729,16 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
   // 排版循环每一轮开头把后交的并进档案（refreshFormat），循环到点时撤下还没交的
   const first = current()
   // 循环里封面核对、封面设计要规范原文和路径：后台还在拆时先存一份（拆完时覆盖）
-  await save(w, FILES.formatInput, { specText, got: [...got.entries()], sample: measured, ...(opts.spec ? { specFile: opts.spec } : {}) } satisfies FormatInput)
+  await save(w, FILES.formatInput, {
+    specText,
+    got: [...got.entries()],
+    sample: measured,
+    ...(opts.spec ? { specFile: opts.spec } : {}),
+    ...(opts.companionFiles?.length ? { companionFiles: opts.companionFiles } : {}),
+  } satisfies FormatInput)
   await save(w, FILES.profile, first.geo.profile)
   w.state.apply({ op: 'set', fields: { profile: { id: first.geo.profile.id, name: first.geo.profile.name, items: first.geo.profile.items } } })
+  syncDanglingSpecAsk(danglingRefs)
   returnedAt = Date.now()
   let settled = false
   const job: FormatJob = {
@@ -2081,19 +2192,46 @@ export async function startCoverDesign(w: Work, until: number): Promise<{ done: 
   const fmtIn = await load<FormatInput>(w, FILES.formatInput).catch(() => undefined)
   const specFile = fmtIn?.specFile ? path.resolve(fmtIn.specFile) : undefined
   if (!specFile) return undefined
+  const companionOriginals = (fmtIn?.companionFiles ?? [])
+    .map((c) => ({ path: path.resolve(c.path), name: c.name }))
+    .filter(
+      (c, idx, arr) =>
+        /\.(pdf|docx|doc)$/i.test(c.path) &&
+        fsSync.existsSync(c.path) &&
+        arr.findIndex((x) => x.path === c.path) === idx,
+    )
+  const isCombinedTxt = /\.txt$/i.test(specFile) && companionOriginals.length > 0
+  const hasMultiCompanions = companionOriginals.length > 1 || companionOriginals.some((c) => c.path !== specFile)
   const stop = new AbortController()
   let settled = false
   const done = (async () => {
     const cmd = nlfmCommand(w)
+    const specSourceLines = isCombinedTxt || hasMultiCompanions
+      ? [
+          `规范合并全文文件：${specFile}（其中已包含全部配套规范、封面模板与声明文件的合并原文）。`,
+          ...(companionOriginals.length
+            ? [
+                `配套版面原件（共${companionOriginals.length}份，可直接读取封面与声明页版面）：`,
+                ...companionOriginals.map((c) =>
+                  /\.pdf$/i.test(c.path)
+                    ? `- 《${c.name}》：${c.path}（用 \`${cmd} measure-page "${c.path}" --page <页> --json\` 读取封面或声明页每行的基线位置、字号、字体、对齐）`
+                    : `- 《${c.name}》：${c.path}（用 \`${cmd} docx-format "${c.path}" --json\` 读取封面或声明页各段与表格的字体、字号、行距、对齐）`,
+                ),
+              ]
+            : []),
+        ]
+      : [
+          `规范文件：${specFile}${/\.pdf$/i.test(specFile) ? `。先找到模板里封面、声明页是第几页（\`${cmd} measure-page "${specFile}" --page <页> --json\` 量每行的位置、字号、字体、对齐，行号从页顶起）` : /\.(docx|doc)$/i.test(specFile) ? `。\`${cmd} docx-format "${specFile}" --json\` 读模板里封面、声明页那几段的格式` : ''}。`,
+        ]
     const task: FanoutTask = {
       id: 'cover-design',
       label: '封面和声明页的版面',
       prompt: taskPrompt(w, '排版循环·封面和声明页的版面', [
         '你只做一件事：照学校规范、模板里的封面页、声明页，给这篇论文写封面和声明页的版面。',
-        `规范文件：${specFile}${/\.pdf$/i.test(specFile) ? `。先找到模板里封面、声明页是第几页（\`${cmd} measure-page "${specFile}" --page <页> --json\` 量每行的位置、字号、字体、对齐，行号从页顶起）` : /\.(docx|doc)$/i.test(specFile) ? `。\`${cmd} docx-format "${specFile}" --json\` 读模板里封面、声明页那几段的格式` : ''}。`,
+        ...specSourceLines,
         `现在的成品：out.pdf（第 1 页起是封面、声明页）；栏目名和原稿封面上认出的信息见 \`${cmd} components --json\` 的 columns 和 cover.json。`,
-        '写 format/cover-draft/cover.html（封面）和 format/cover-draft/declaration.html（声明页）（写在草稿目录，代码收到后放进 format/pages/ 统一重排；不要直接写 format/pages/，也不要自己跑排版）：栏目值用 {{栏目名}}；样式写在同一个文件的 <style> 里；用普通的块（div、p、table）从上往下排，不要用 position:absolute（会被裁掉）；字体只用 宋体、黑体、楷体、仿宋、Times New Roman。',
-        '代码核对四件事，不过的这一版不收、照原来的排：原稿封面上的每一项信息原样都在；模板上有、原稿没有的栏（学校代码、分类号、密级、学号之类）只留空，不填任何值、不抄模板的示例；不出页面；字体都嵌入。声明页正文照模板原文抄。',
+        '写 format/cover-draft/cover.html（封面）和 format/cover-draft/declaration.html（声明页）（写在草稿目录，代码收到后放进 format/pages/ 统一重排；不要直接写 format/pages/，也不要自己跑排版）：栏目值用 {{栏目名}}；样式写在同一个文件的 <style> 里；用普通的块（div、p、table）从上往下排，不要用 position:absolute（会被裁掉）；若规范有多份独立成页的声明，在 declaration.html 里每两份声明之间单独写一行 <!-- nlfm-page-break -->（代码按此拆成多页分别排，不要塞进一页）；字体只用 宋体、黑体、楷体、仿宋、Times New Roman。',
+        '代码核对四件事，不过的这一版不收、照原来的排：原稿封面上的每一项信息原样都在；模板上有、原稿没有的栏（学校代码、分类号、密级、学号之类）只留空，不填任何值、不抄模板的示例；不出页面；字体都嵌入。声明页正文必须逐字取自规范或模板文件里的原文——若规范文件只提了声明标题而未给出声明正文原文，切勿凭记忆编写声明正文（会被代码判编造拦截），此时只写 cover.html，不要写 declaration.html。',
         '最多十几步，写好就交：pages 写你写了哪几页（cover、declaration），report 一两句话。',
       ].join('\n')),
       schema: { type: 'object', additionalProperties: false, properties: { pages: { type: 'array', items: { type: 'string' } }, report: { type: 'string' } }, required: ['pages', 'report'] },
@@ -2166,8 +2304,13 @@ async function guardCover(w: Work, e: Engine, custom: Profile, out: { pdf: Uint8
   const pages = (custom as Profile & { pages?: Record<string, string> }).pages
   if (!pages || !Object.keys(pages).length) return undefined
   const allowedText = (await load<FormatInput>(w, FILES.formatInput))?.specText ?? ''
+  const raw = await load<RawBlock[]>(w, FILES.raw)
+  const extraPool = (raw ?? [])
+    .slice(0, 12)
+    .map((b) => rawText(b).trim())
+    .filter((t) => t.length > 0 && t.length <= 120)
   try {
-    const g = await coverGuard(e, { pdf: out.pdf, pageTable: out.pageTable, doc: out.doc, allowedText, profile: custom as never })
+    const g = await coverGuard(e, { pdf: out.pdf, pageTable: out.pageTable, doc: out.doc, allowedText, extraPool, profile: custom as never })
     await writeStageJson(w, 'build/cover-guard.json', g).catch(() => undefined)
     return g
   } catch (err) {
@@ -2227,7 +2370,8 @@ export async function honestOf(w: Work, opts: { checkOnly?: boolean } = {}): Pro
   if (!profile || !report) return undefined
   const use = opts.checkOnly ? undefined : await load<{ typeset?: { ids: string[] } | null; word?: { ids: string[] } }>(w, FILES.itemUse)
   const record = await load<FormatRecord>(w, FILES.format)
-  const map = await load<{ entries?: FlowEntry[] }>(w, FILES.map)
+  const map = await load<{ entries?: FlowEntry[]; pages?: { page: number; group?: string; kind?: string; blank?: boolean }[] }>(w, FILES.map)
+  const pf = opts.checkOnly ? undefined : await load<Preflight>(w, FILES.preflight)
   const merges = (await load<{ loop?: { formatMerges?: { accepted: boolean; why?: string; rejectedItems?: { id: string; part: string; prop: string; say: string; why?: string }[] }[] } }>(w, FILES.build))?.loop?.formatMerges ?? []
   // 整批没收的那几项，和收下了的那一次里没并进去的几项（退回的、按部位分开试没收的，各带自己的为什么；P15 续）
   const notMerged = merges.flatMap((m) => (m.rejectedItems ?? []).map((x) => ({ ...x, why: x.why ?? m.why ?? '重排没收' })))
@@ -2238,6 +2382,8 @@ export async function honestOf(w: Work, opts: { checkOnly?: boolean } = {}): Pro
     ...(use ? { use } : {}),
     ...(record ? { record } : {}),
     ...(map?.entries ? { map: map.entries } : {}),
+    ...(map?.pages ? { pageTable: map.pages } : {}),
+    ...(pf?.issues?.length ? { preflightIssues: pf.issues } : {}),
     ...(opts.checkOnly ? { checkOnly: true } : {}),
     ...(notMerged.length ? { notMerged } : {}),
     ...(formatProfile ? { formatProfile: formatProfile.items } : {}),
@@ -2373,7 +2519,7 @@ function typesetFixPrompt(w: Work, msg: string, profile: Profile, history: reado
  */
 export async function typesetOrRework(
   w: Work, e: Engine, doc: Doc, profile: Profile,
-  opts: { fonts: ReturnType<Engine['fontTableFromDir']>; until: number; reassemble?: (labels: Record<string, Role>) => Doc; typeset?: typeof typesetWhatWeCan },
+  opts: { fonts: ReturnType<Engine['fontTableFromDir']>; until: number; reassemble?: (labels: Record<string, Role>, profile?: Profile) => Doc; typeset?: typeof typesetWhatWeCan },
 ) {
   const typeset = opts.typeset ?? typesetWhatWeCan
   const log: TypesetRework = { tidied: [], attempts: [], ok: false }
@@ -2449,7 +2595,7 @@ export async function typesetOrRework(
     if (labelsAfter && labelsBefore && opts.reassemble && JSON.stringify(labelsAfter) !== JSON.stringify(labelsBefore)) {
       const n = Object.keys(labelsAfter).filter((id) => labelsAfter[id] !== labelsBefore[id]).length
       try {
-        src = opts.reassemble(labelsAfter)
+        src = opts.reassemble(labelsAfter, cur)
         await save(w, FILES.doc, src)
         changed.push(`改了 ${n} 块的标签，重新装配`)
       } catch (err2) {
@@ -2529,13 +2675,42 @@ export async function typesetOrRework(
   }
 }
 
-/** 别人交来的 PDF 没有对照表：按档案特征认出的行，同一页上连着的同一部位并成一块。 */
-export function mapFromLabeled(pages: readonly { page: number; lines: readonly { baseline: number; x0: number; x1: number; part?: string }[] }[]): FlowEntry[] {
+/** 别人交来的 PDF 没有对照表：按档案特征认出的行与图片，排除页眉页脚和图内字，同一页上按纵向位置合并成流项。 */
+export function mapFromLabeled(
+  pages: readonly {
+    page: number
+    lines: readonly { baseline: number; x0: number; x1: number; part?: string; furniture?: boolean; inside?: string }[]
+    images?: readonly { top: number; bottom: number; x0: number; x1: number; part?: string }[]
+  }[],
+): FlowEntry[] {
   const out: FlowEntry[] = []
   let n = 0
   for (const p of pages) {
+    type Item =
+      | { kind: 'line'; y: number; line: (typeof p.lines)[number] }
+      | { kind: 'image'; y: number; im: NonNullable<typeof p.images>[number] }
+    const merged: Item[] = []
+    for (const l of p.lines) {
+      if (l.furniture === true || Boolean(l.inside) || l.part === '页眉' || l.part === '页码' || l.part === '页脚') continue
+      merged.push({ kind: 'line', y: l.baseline, line: l })
+    }
+    for (const im of p.images ?? []) {
+      merged.push({ kind: 'image', y: im.top, im })
+    }
+    merged.sort((a, b) => a.y - b.y)
     let cur: FlowEntry | undefined
-    for (const l of [...p.lines].sort((a, b) => a.baseline - b.baseline)) {
+    for (const item of merged) {
+      if (item.kind === 'image') {
+        cur = undefined
+        const im = item.im
+        out.push({
+          id: `im${++n}`,
+          part: (im.part ?? '图') as FlowEntry['part'],
+          segments: [{ page: p.page, baselines: [im.top, im.bottom], x0: im.x0, x1: im.x1 }],
+        })
+        continue
+      }
+      const l = item.line
       if (!l.part) {
         cur = undefined
         continue
@@ -2546,12 +2721,240 @@ export function mapFromLabeled(pages: readonly { page: number; lines: readonly {
         seg.x0 = Math.min(seg.x0, l.x0)
         seg.x1 = Math.max(seg.x1, l.x1)
       } else {
-        cur = { id: `l${++n}`, part: l.part, segments: [{ page: p.page, baselines: [l.baseline], x0: l.x0, x1: l.x1 }] }
+        cur = { id: `l${++n}`, part: l.part as FlowEntry['part'], segments: [{ page: p.page, baselines: [l.baseline], x0: l.x0, x1: l.x1 }] }
         out.push(cur)
       }
     }
   }
   return out
+}
+
+/**
+ * 原稿没有手打静态目录（如 Markdown/初稿直接交来排学位论文），而具备完整论文结构（有摘要或至少两章正文）且档案规定了目录时，
+ * 自动注入一个空块的 `~toc` 部分供排版器和 Word 导出器按各级标题生成目录。单章小片段测试不注入。
+ */
+export function ensureAutoToc(doc: Doc, profile: Profile): Doc {
+  if (doc.parts.some((p) => p.kind === 'toc' || p.kind === 'toc-en')) return doc
+  const chapters = doc.parts.filter((p) => p.kind === 'chapter' && p.blocks.some((b) => b.kind === 'heading'))
+  const hasAbstract = doc.parts.some((p) => p.kind === 'abstract-zh' || p.kind === 'abstract-en')
+  if (!chapters.length || (!hasAbstract && chapters.length < 2)) return doc
+  if (!profile.items.some((it) => it.part === '目录')) return doc
+  const hasExplicitTocSpec = profile.items.some((it) => it.part === '目录' && it.source.kind !== 'default')
+  const orderVal = profile.items.find((it) => it.part === '全文' && it.prop === '顺序')?.value
+  if (
+    !hasExplicitTocSpec &&
+    typeof orderVal === 'string' &&
+    orderVal.trim() &&
+    /(?:正文|摘要|参考文献)/.test(orderVal) &&
+    !/目录|目次|contents/i.test(orderVal)
+  ) {
+    return doc
+  }
+  return {
+    ...doc,
+    parts: [...doc.parts, { kind: 'toc', id: '~toc', blocks: [], footnotes: [] }],
+  }
+}
+
+function setSingleAsk(w: Work, id: string, ask: Ask | undefined): void {
+  const prev = w.state.get().asks
+  const others = prev.filter((a) => a.id !== id)
+  if (!ask) {
+    if (others.length !== prev.length) w.state.apply({ op: 'set', fields: { asks: others } })
+    return
+  }
+  const existing = prev.find((a) => a.id === id)
+  const merged = existing?.chosen && !ask.chosen ? { ...ask, chosen: existing.chosen } : ask
+  w.state.apply({ op: 'ask', ask: merged })
+}
+
+/**
+ * 检测正文是否频繁使用“段首加粗短词同行接排起段”：
+ * - 命中可升格簇时生成 `struct-runhead` Ask（默认 `promote` 自动升格为带统一编号的次一级标题，用户可选 `keep` 保留原稿接排）；
+ * - 未命中时清理旧的 `struct-runhead` Ask，原样返回。
+ */
+export function applyRunheadHandling(
+  w: Work,
+  e: Engine,
+  doc: Doc,
+  profile: Profile,
+): { doc: Doc; ask?: Ask; promotedCount: number } {
+  const det = e.detectRunInHeadings(doc)
+  if (det.promotableIds.length === 0) {
+    setSingleAsk(w, RUNHEAD_ASK_ID, undefined)
+    return { doc, promotedCount: 0 }
+  }
+  const prevChosen = w.state.get().asks.find((a) => a.id === RUNHEAD_ASK_ID)?.chosen
+  const clusterCount = det.clusters.filter((c) => c.canPromote).length
+  const ask: Ask = {
+    id: RUNHEAD_ASK_ID,
+    title: `正文有 ${det.promotableIds.length} 处“加粗短词接排起段”，默认转为独立成行的次一级标题`,
+    detail: `检测到 ${clusterCount} 处小节下频繁使用无编号加粗短词同行起段（共 ${det.promotableIds.length} 段）。学位论文通常要求改用带统一编号的次一级标题（如四级标题）；默认已为你自动转为次一级标题并连续编号，也可改为保留原稿接排样式。`,
+    options: [
+      { id: 'promote', label: '转为独立成行的次一级标题（推荐）' },
+      { id: 'keep', label: '保留原稿段首加粗接排' },
+    ],
+    ...(prevChosen ? { chosen: prevChosen } : {}),
+  }
+  setSingleAsk(w, RUNHEAD_ASK_ID, ask)
+  const chosen = w.state.get().asks.find((a) => a.id === RUNHEAD_ASK_ID)?.chosen ?? 'promote'
+  if (chosen !== 'keep') {
+    const res = e.promoteRunInHeadings(doc, profile, { blockIds: new Set(det.promotableIds) })
+    return { doc: res.doc, ask, promotedCount: res.promoted.length }
+  }
+  return { doc, ask, promotedCount: 0 }
+}
+
+/**
+ * 受控引文体例转换（P23-A）：
+ * - 检出著者-年引文冲突或叙述体缺括号年份时生成 `struct-citations` Ask；
+ * - 未经用户明确选择 `convert` 前绝不静默改写原稿；确认后自动转为顺序编码上标，叙述体严格保留括号出版年（如“Ding 等（2024）[1]”）。
+ */
+export function applyCitationConversionHandling(
+  w: Work,
+  e: Engine,
+  doc: Doc,
+  profile: Profile,
+): { doc: Doc; ask?: Ask; convertedCount: number; filledBareYearCount: number; warnings: string[] } {
+  const det = e.detectCitationStyleConflict(doc, profile)
+  const prevChosen = w.state.get().asks.find((a) => a.id === CITATION_ASK_ID)?.chosen
+  if (!det.convertible && prevChosen !== 'convert') {
+    setSingleAsk(w, CITATION_ASK_ID, undefined)
+    return { doc, convertedCount: 0, filledBareYearCount: 0, warnings: [] }
+  }
+  const hasAuthorYear = det.authorYearCount >= 2 && det.matchedCount >= 1 && det.seqCiteCount === 0
+  const bareCount = det.bareNarrativeCites.filter((b) => Boolean(b.suggestedYear)).length
+  const ask: Ask = hasAuthorYear
+    ? {
+        id: CITATION_ASK_ID,
+        title: `正文检出${det.authorYearCount}处著者-年引文，是否按规范转为顺序编码`,
+        detail: `当前格式要求顺序编码制（上标方括号编号并按出现顺序排列文末文献），原稿正文中有${det.authorYearCount}处著者-年引文（已精确匹配文末文献${det.matchedCount}处）。确认转换后，括号引文将转为上标序号并自动重排文末参考文献；叙述体引文（如“Ding 等（2024）”）会保留括号年份写成“Ding 等（2024）[1]”，绝不删去年份。未确认前保持原稿引文不变。`,
+        options: [
+          { id: 'convert', label: '转为顺序编码并保留叙述体年份（推荐）' },
+          { id: 'keep', label: '保持原稿著者-年引文' },
+        ],
+        ...(prevChosen ? { chosen: prevChosen } : {}),
+      }
+    : {
+        id: CITATION_ASK_ID,
+        title: `正文有${bareCount || det.bareNarrativeCites.length}处叙述体引文缺括号年份，是否按文献补全`,
+        detail: `检出正文存在类似“作者[1]”的叙述体引文，缺少括号出版年。按中文学位论文顺序编码习惯，叙述体引用建议写为“作者（年份）[1]”。确认后按文末对应参考文献自动补全括号年份，未确认前保持原稿不变。`,
+        options: [
+          { id: 'convert', label: '按文末文献补全括号年份（推荐）' },
+          { id: 'keep', label: '保持原稿不变' },
+        ],
+        ...(prevChosen ? { chosen: prevChosen } : {}),
+      }
+  if (det.convertible) setSingleAsk(w, CITATION_ASK_ID, ask)
+  const chosen = w.state.get().asks.find((a) => a.id === CITATION_ASK_ID)?.chosen ?? 'keep'
+  if (chosen === 'convert') {
+    const res = e.convertAuthorYearCitations(doc, profile)
+    return {
+      doc: res.doc,
+      ask,
+      convertedCount: res.convertedCount,
+      filledBareYearCount: res.filledBareYearCount,
+      warnings: res.warnings,
+    }
+  }
+  return { doc, ask, convertedCount: 0, filledBareYearCount: 0, warnings: [] }
+}
+
+/**
+ * 受控混合标题与图表编号统一（P23-B）：
+ * - 检出含字母混编标题/图表（如 5.A、表 3.B.1）或跨规范编号体例时生成 `struct-numbering` Ask；
+ * - 未经用户明确选择 `unify` 前绝不静默改写；确认后按目标规范连续重编并同步联动改写正文交叉引用。
+ */
+export function applyNumberingUnifyHandling(
+  w: Work,
+  e: Engine,
+  doc: Doc,
+  profile: Profile,
+): { doc: Doc; ask?: Ask; unifiedCount: number; crossRefCount: number } {
+  const det = e.detectNumberingMix(doc, profile)
+  const prevChosen = w.state.get().asks.find((a) => a.id === UNIFY_NUM_ASK_ID)?.chosen
+  if (!det.hasMix && prevChosen !== 'unify') {
+    setSingleAsk(w, UNIFY_NUM_ASK_ID, undefined)
+    return { doc, unifiedCount: 0, crossRefCount: 0 }
+  }
+  const totalCount = det.headingRemaps.length + det.captionRemaps.length + det.promotableCaptions.length
+  const ask: Ask = {
+    id: UNIFY_NUM_ASK_ID,
+    title: `正文标题或图表编号存在混合体例（${totalCount}处），是否按规范统一`,
+    detail: `${det.reasons.join('；')}。确认统一后，将按当前规范连续重编正文各章标题与图表序号（不动附录），并自动联动同步正文中的交叉引用（如“见表 3.B.1”“第 5.A 节”），正文文字保持不变。未确认前保持原稿编号不变。`,
+    options: [
+      { id: 'unify', label: '按规范统一编号并联动正文引用（推荐）' },
+      { id: 'keep', label: '保持原稿编号不变' },
+    ],
+    ...(prevChosen ? { chosen: prevChosen } : {}),
+  }
+  if (det.hasMix) setSingleAsk(w, UNIFY_NUM_ASK_ID, ask)
+  const chosen = w.state.get().asks.find((a) => a.id === UNIFY_NUM_ASK_ID)?.chosen ?? 'keep'
+  if (chosen === 'unify') {
+    const res = e.unifyDocumentNumbering(doc, profile)
+    return {
+      doc: res.doc,
+      ask,
+      unifiedCount: res.detection.headingRemaps.length + res.detection.captionRemaps.length + res.promotedCaptionCount,
+      crossRefCount: res.crossRefCount,
+    }
+  }
+  return { doc, ask, unifiedCount: 0, crossRefCount: 0 }
+}
+
+/** 汇总执行受控文稿转换与补录清理（P23：缺项补录/清理 + 段首接排升格 + 引文转换 + 混合编号统一）。 */
+export function applyManuscriptConversionsSync(
+  w: Work,
+  e: Engine,
+  doc: Doc,
+  profile: Profile,
+  savedQuickFix: QuickFixPatch,
+): { doc: Doc; quickFix?: QuickFixState; warnings: string[] } {
+  const warnings: string[] = []
+  let cur = doc
+  const hadPatch = Object.keys(savedQuickFix).length > 0
+  if (hadPatch) {
+    cur = e.applyManuscriptQuickFixes(cur, savedQuickFix).doc
+  }
+  cur = applyRunheadHandling(w, e, cur, profile).doc
+  const citeRes = applyCitationConversionHandling(w, e, cur, profile)
+  cur = citeRes.doc
+  warnings.push(...citeRes.warnings)
+  const numRes = applyNumberingUnifyHandling(w, e, cur, profile)
+  cur = numRes.doc
+
+  const det = e.detectManuscriptQuickFixes(cur, profile)
+  const quickFix: QuickFixState | undefined =
+    det.hasAny || hadPatch
+      ? {
+          ...(det.missingTitleEn ? { missingTitleEn: true } : {}),
+          ...(det.missingAbstractEn ? { missingAbstractEn: true } : {}),
+          ...(det.currentTitleEn ? { titleEn: det.currentTitleEn } : {}),
+          ...(det.currentAbstractEn ? { abstractEn: det.currentAbstractEn } : {}),
+          ...(det.currentKeywordsEn ? { keywordsEn: det.currentKeywordsEn } : {}),
+          ...(det.keywordsZh
+            ? {
+                keywordsZh: {
+                  current: det.keywordsZh.current,
+                  count: det.keywordsZh.count,
+                  max: det.keywordsZh.max,
+                  ...(det.keywordsZh.suggested ? { suggested: det.keywordsZh.suggested } : {}),
+                },
+              }
+            : {}),
+          ...(det.emoji.count > 0 || savedQuickFix.stripEmoji
+            ? {
+                emoji: {
+                  count: det.emoji.count,
+                  symbols: det.emoji.symbols,
+                  ...(savedQuickFix.stripEmoji ? { cleaned: true } : {}),
+                },
+              }
+            : {}),
+        }
+      : undefined
+
+  return { doc: cur, ...(quickFix ? { quickFix } : {}), warnings }
 }
 
 /** 用户在“要你定的事”里选了“按帮手”的段，换成帮手的标签。 */
@@ -2609,12 +3012,17 @@ export async function withCustom(w: Pick<Work, 'dir'> & { fonts?: string }, prof
     if (u.fixes.length) unitNotes.push(`format/${cssNames[i]!}：${u.fixes.join('、')}`)
     return u.text
   })
+  const pageNames = (await fs.readdir(path.join(dir, 'pages')).catch(() => [] as string[])).filter((x) => x.endsWith('.html')).sort()
+  const pages: Record<string, string> = {}
+  for (const n of pageNames) {
+    const rawPage = await fs.readFile(path.join(dir, 'pages', n), 'utf8')
+    const u = sanitizeCustomHtmlUnits(rawPage)
+    if (u.fixes.length) unitNotes.push(`format/pages/${n}：${u.fixes.join('、')}`)
+    pages[n.replace(/\.html$/, '')] = u.text
+  }
   if (unitNotes.length) {
     await noteFallback(w as Work, `自定义样式中的物理单位与微缩字号已按10倍排版换算：${unitNotes.join('；')}`)
   }
-  const pageNames = await fs.readdir(path.join(dir, 'pages')).catch(() => [] as string[])
-  const pages: Record<string, string> = {}
-  for (const n of pageNames.filter((x) => x.endsWith('.html'))) pages[n.replace(/\.html$/, '')] = await fs.readFile(path.join(dir, 'pages', n), 'utf8')
   // 样式和固定页里的 font-family 按字体表核对（P15 续）：字体表里没有的换成同一类的已有字体或这一处的字体，
   // 换不了（字体表是空的）的固定页不收，照内置的排法排；改了什么记进 fallbacks.json。只改排版用的这一份，不改子 agent 的文件
   const table = cssNames.length || Object.keys(pages).length ? await fontNames(w) : undefined
@@ -2707,6 +3115,16 @@ export async function buildPaper(w: Work, opts: { loop?: boolean; budgetMs?: num
           const nextTxt = rawText(nextBlk).trim()
           if (/^(?:——|—|--|──)\s*[\u4e00-\u9fffA-Za-z0-9]/.test(nextTxt) && nextTxt.length <= 60 && !cand.includes(nextTxt)) {
             cand += nextTxt
+          } else if (
+            (nextBlk.clues.bold || nextBlk.clues.align === 'center') &&
+            nextTxt.length >= 4 &&
+            nextTxt.length <= 50 &&
+            /[\u4e00-\u9fff]{4}/.test(nextTxt) &&
+            !/[:：]/.test(nextTxt) &&
+            !/(大学|学院|学校|学位论文|毕业论文|声明|授权书|\d{4}\s*年)/.test(nextTxt) &&
+            !cand.includes(nextTxt)
+          ) {
+            cand += `\n${nextTxt}`
           }
         }
       }
@@ -2716,6 +3134,10 @@ export async function buildPaper(w: Work, opts: { loop?: boolean; budgetMs?: num
       const fallback = titleFromFirstChapterHeading(doc, (content) => e.inlineText(content as never))
       if (fallback.title) doc.meta.title = fallback.title
     }
+    const baseTitle = doc.meta.title
+    const savedQuickFix = await readQuickFixFile(w.dir)
+    const conv = applyManuscriptConversionsSync(w, e, doc, profile, savedQuickFix)
+    doc = ensureAutoToc(conv.doc, profile)
     await save(w, FILES.doc, doc)
     const msAssemble = Date.now() - tAsm
     const cover = coverState({
@@ -2729,7 +3151,12 @@ export async function buildPaper(w: Work, opts: { loop?: boolean; budgetMs?: num
     // 排版报错不整次失败：代码先规整、再交给子 agent 改格式或标签重排（最多 3 次，预算算在排版这一步）
     const first = await typesetOrRework(w, e, doc, profile, {
       fonts, until,
-      reassemble: (final) => e.assemble(raw, applyChoices({ ...rec, final }, w.state.get().asks), meta),
+      reassemble: (final, nextProfile) => {
+        const pNext = nextProfile ?? profile
+        const again = e.assemble(raw, applyChoices({ ...rec, final }, w.state.get().asks), meta)
+        if (again.meta.title === undefined && baseTitle !== undefined) again.meta.title = baseTitle
+        return ensureAutoToc(applyManuscriptConversionsSync(w, e, again, pNext, savedQuickFix).doc, pNext)
+      },
     })
     let { result, doc: used, leftOut: dropped } = first
     profile = first.profile
@@ -2788,7 +3215,6 @@ export async function buildPaper(w: Work, opts: { loop?: boolean; budgetMs?: num
               report = again
               await save(w, FILES.pdf, result.pdf)
               await saveItemUse(w, { typeset: result })
-    await saveItemUse(w, { typeset: result })
               await save(w, FILES.docTypeset, used)
               await save(w, FILES.profileTypeset, profile)
               await save(w, FILES.map, { profile: profile.id, entries: result.map, pages: result.pageTable })
@@ -2803,7 +3229,7 @@ export async function buildPaper(w: Work, opts: { loop?: boolean; budgetMs?: num
 
     // Word（引擎有导出就给）
     const fontWarns = await readSessionFontWarnings(w.dir)
-    const warnings = [...fontWarns, ...result.warnings.filter((x) => !fontWarns.includes(x))]
+    const warnings = [...fontWarns, ...conv.warnings, ...result.warnings.filter((x) => !fontWarns.includes(x))]
     let word = false
     let wordWhole = false
     const exporter = wordExporter(e)
@@ -2846,7 +3272,7 @@ export async function buildPaper(w: Work, opts: { loop?: boolean; budgetMs?: num
       ...(review.length ? { review } : {}),
     }
     w.state.apply({ op: 'output', output })
-    w.state.apply({ op: 'set', fields: { cover } })
+    w.state.apply({ op: 'set', fields: { cover, quickFix: conv.quickFix ?? null } })
     // 以前的版本把封面栏目、排不了的东西做成“要你定的事”；现在各有地方列，旧会话里留下的清掉
     setAsks(w, 'cover-', [])
     setAsks(w, 'left-', [])
@@ -2900,10 +3326,20 @@ const areaOfKey = (key: string) => AREAS.find((a) => SELFTEST_KEYS[a.id] === key
 
 /** 子 agent 改了样式以后重排、重查一遍；文字对不上或不过的更多就不用新的。返回用没用上。（旧的单步自测工具用；排版循环用 retypesetRound。） */
 async function retypeset(w: Work, e: Engine): Promise<boolean> {
-  const doc = await load<Doc>(w, FILES.doc)
+  let doc = await load<Doc>(w, FILES.doc)
   const before = await load<CheckReport>(w, FILES.check)
   if (!doc || !before) return false
   const profile = await profileOf(w)
+  const raw = await load<RawBlock[]>(w, FILES.raw)
+  const rec = await load<LabelsRecord>(w, FILES.labels)
+  if (raw && rec) {
+    const meta = { ...(await readCoverFile(w.dir)) }
+    const again = e.assemble(raw, applyChoices(rec, w.state.get().asks), meta)
+    if (again.meta.title === undefined && doc.meta.title !== undefined) again.meta.title = doc.meta.title
+    doc = ensureAutoToc(applyRunheadHandling(w, e, again, profile).doc, profile)
+  } else {
+    doc = ensureAutoToc(applyRunheadHandling(w, e, doc, profile).doc, profile)
+  }
   const fonts = e.fontTableFromDir(fontsDir(w.fonts))
   try {
     const custom = await withCustom(w, profile)
@@ -3296,7 +3732,7 @@ export async function applyRoundEdits(w: Work, e: Engine, edits: readonly AreaEd
       if (c) next.check = c
       else if (it.check && 'target' in it.check && typeof (it.check as { target: unknown }).target === typeof value) next.check = { ...it.check, target: value } as FormatItem['check']
       const trial = { ...profile, items: profile.items.map((x) => (x === it ? next : x)) }
-      const wording = wordingProblem(next)
+      const wording = wordingProblem(next, e)
       if (wording || e.validateProfile(trial).some((p) => p.id === it.id)) { rejected.push(`${ed.area}：${ed.id} 改成“${ed.value}”不合档案的约定${wording ? `（${wording.slice(0, 80)}）` : ''}`); continue }
       // 改了以后几何数值不成立（目录第一条跑到标题上面、页眉压进正文……）：不改（P13 第 5 类）
       const geo = geometryProblems(e, trial, e.BUILTIN_PROFILES['generic-cn']?.items ?? []).find((c) => c.change.id === it.id || c.against.id === it.id)
@@ -3354,16 +3790,20 @@ export async function retypesetRound(w: Work, e: Engine, opts: { typesetRound: n
   const no = (why: string, extra: Partial<RetypesetResult> = {}): RetypesetResult => ({ accepted: false, why, before, ms: Date.now() - t0, ...extra })
   try {
     let doc = await need<Doc>(w, FILES.doc, '还没有装好的文档：先排版')
-    if (opts.labelsChanged) {
-      const raw = await need<RawBlock[]>(w, FILES.raw, '还没有读入论文')
-      const rec = await need<LabelsRecord>(w, FILES.labels, '还没有认结构')
+    const fonts = e.fontTableFromDir(fontsDir(w.fonts))
+    let profile = await profileOf(w)
+    const raw = await load<RawBlock[]>(w, FILES.raw)
+    const rec = await load<LabelsRecord>(w, FILES.labels)
+    if (raw && rec) {
       const meta = { ...(await readCoverFile(w.dir)) }
       const again = e.assemble(raw, applyChoices(rec, w.state.get().asks), meta)
       if (again.meta.title === undefined && doc.meta.title !== undefined) again.meta.title = doc.meta.title
-      doc = again
+      doc = ensureAutoToc(applyRunheadHandling(w, e, again, profile).doc, profile)
+    } else if (opts.labelsChanged) {
+      throw new Error('还没有读入论文或认结构')
+    } else {
+      doc = ensureAutoToc(applyRunheadHandling(w, e, doc, profile).doc, profile)
     }
-    const fonts = e.fontTableFromDir(fontsDir(w.fonts))
-    let profile = await profileOf(w)
     // 这一轮改进来的字体名也按字体表规整（和第一遍排版一样）
     const tidy = tidyFontNames(profile, Object.keys(fonts))
     if (tidy.changed.length) {
@@ -3451,7 +3891,23 @@ export async function retypesetRound(w: Work, e: Engine, opts: { typesetRound: n
     await save(w, FILES.build, { ...build, pages: result.pages.length, textSame: result.text.same, textDiff: textDiffOf(result.text), leftOutChars, check: report.summary, typesetRound: opts.typesetRound, wordRound: word ? opts.typesetRound : build.wordRound })
     const output = w.state.get().output
     const samplePdf = samplePdfUrlOf(w)
-    if (output) w.state.apply({ op: 'output', output: { ...output, pdf: `${w.url(FILES.pdf)}&v=${Date.now()}`, ...(samplePdf ? { samplePdf } : {}), ...(word ? { word: `${w.url(FILES.word)}&v=${Date.now()}` } : {}), pages: result.pages.length, map: result.map, report } })
+    const nextReview = reviewNotes(result.review ?? [])
+    if (output) {
+      const { review: _oldReview, ...restOutput } = output
+      w.state.apply({
+        op: 'output',
+        output: {
+          ...restOutput,
+          pdf: `${w.url(FILES.pdf)}&v=${Date.now()}`,
+          ...(samplePdf ? { samplePdf } : {}),
+          ...(word ? { word: `${w.url(FILES.word)}&v=${Date.now()}` } : {}),
+          pages: result.pages.length,
+          map: result.map,
+          report,
+          ...(nextReview.length ? { review: nextReview } : {}),
+        },
+      })
+    }
     setAsks(w, 'text-', textAsks(report, profile))
     await honestOf(w).catch(() => undefined)
     return { accepted: true, why: '比上一版不差，用这一版', before, after, textSame: result.text.same, pages: result.pages.length, ms: Date.now() - t0, ...fixedNote }
@@ -3700,7 +4156,10 @@ export async function prepare(w: Work, input: PaperInput | undefined, opts: { pr
     w.state.apply({ op: 'step', step: 'format' })
     const ms = await noteStage(w, 'prepare', t0)
     if (w.slots) await withAgentFileLock(w, (all) => { all.slots = w.slots!() })
-    return { segment: 'prepare', recognized: 'skipped' in recognized ? recognized : { pages: recognized.pages, lines: recognized.lines, covered: recognized.covered, subagents: recognized.subagents, timedOut: recognized.timedOut }, format, ms, parallel: true, next: PREPARE_NEXT.check }
+    return { segment: 'prepare', recognized: 'skipped' in recognized ? recognized : { pages: recognized.pages, lines: recognized.lines, covered: recognized.covered, subagents: recognized.subagents, timedOut: recognized.timedOut }, format, asks: openAsks(w.state.get()), ms, parallel: true, next: PREPARE_NEXT.check }
+  }
+  for (const prefix of ['fmt-', 'unsure-', SPEC_SUPPLEMENT_ASK_ID, 'label-', 'struct-', 'text-']) {
+    setAsks(w, prefix, [])
   }
   // 读入先领名额（PRIORITY），拆格式同时排队；一键排完的拆格式派出去就返回，在后台接着跑。
   // 读入先要解析原稿（几秒到几十秒）才派子 agent：拆格式等读入的子 agent 排上队（或读入结束）再派，
@@ -3724,7 +4183,7 @@ export async function prepare(w: Work, input: PaperInput | undefined, opts: { pr
   await pruneIrrelevantAsks(w)
   const ms = await noteStage(w, 'prepare', t0)
   if (w.slots) await withAgentFileLock(w, (all) => { all.slots = w.slots!() })
-  return { segment: 'prepare', read, format, ms, parallel: true, next: PREPARE_NEXT[w.mode] }
+  return { segment: 'prepare', read, format, asks: openAsks(w.state.get()), ms, parallel: true, next: PREPARE_NEXT[w.mode] }
 }
 
 /** 准备段结果里给排版员的下一步（第一次真跑有一例把“排版器还缺的必需项”当成卡住，没往下走）。 */
@@ -3958,9 +4417,21 @@ async function loopBody(w: Work, opts: { budgetMs?: number }, t0: number) {
     const snapC = await snapshotRound(w)
     try {
       // 草稿放进 format/pages/ 再统一重排（子 agent 不直接写 pages：查证轮撤回改动时会连带删掉）
+      const drafts = await coverDrafts(w)
       await fs.mkdir(path.join(w.dir, 'format', 'pages'), { recursive: true })
-      for (const n of await coverDrafts(w)) await fs.copyFile(path.join(w.dir, 'format', 'cover-draft', n), path.join(w.dir, 'format', 'pages', n))
-      const r = await retypesetRound(w, e, { typesetRound: typesetNo + 1, labelsChanged: false })
+      for (const n of drafts) await fs.copyFile(path.join(w.dir, 'format', 'cover-draft', n), path.join(w.dir, 'format', 'pages', n))
+      let r = await retypesetRound(w, e, { typesetRound: typesetNo + 1, labelsChanged: false })
+      // 若同时写了 cover.html 和 declaration.html 而因声明页未过核对被拒，单独试留 cover.html
+      if (!r.accepted && drafts.includes('cover.html') && drafts.includes('declaration.html') && left(until) >= retypesetReserve) {
+        await restoreRound(w, snapC)
+        await fs.mkdir(path.join(w.dir, 'format', 'pages'), { recursive: true })
+        await fs.copyFile(path.join(w.dir, 'format', 'cover-draft', 'cover.html'), path.join(w.dir, 'format', 'pages', 'cover.html'))
+        const rCoverOnly = await retypesetRound(w, e, { typesetRound: typesetNo + 1, labelsChanged: false })
+        if (rCoverOnly.accepted) {
+          await noteFallback(w, `自定义声明页未过核对（${r.why.slice(0, 90)}），仅收下自定义封面版面，声明页按内置排法处理`)
+          r = rCoverOnly
+        }
+      }
       formatMerges.push({ round, at: Date.now(), items: 0, areas: ['cover'], accepted: r.accepted, why: r.accepted ? '封面和声明页的版面' : `封面和声明页的版面：${r.why}`, ms: r.ms })
       if (!r.accepted) {
         await restoreRound(w, snapC)
@@ -4220,8 +4691,10 @@ async function loopBody(w: Work, opts: { budgetMs?: number }, t0: number) {
   }
   // 后台的封面设计：交了、时间够就并进去；还没交的撤下（照内置的排法排，交付说明写明）
   if (stop !== 'paused' && coverJob && !coverApplied) {
-    // 查证先停了、时间还够：最多再给封面设计留 45 秒收尾（不让一个后台封面任务拖慢整个循环几分钟，P17a 第 14 项）
-    const wait = Math.min(45_000, left(until) - retypesetReserve * (formatJobOf(w) && !formatJobOf(w)!.settled ? 2 : 1))
+    // 查证先停了、时间还够：第一轮快结束时至少给封面设计凑足约 150 秒总窗口（慢轮仍最多补等 45 秒，P17a 第 14 项）
+    const coverElapsed = Date.now() - (timing[0]?.startedAt ?? t0)
+    const capWait = Math.max(45_000, 150_000 - coverElapsed)
+    const wait = Math.min(capWait, left(until) - retypesetReserve * (formatJobOf(w) && !formatJobOf(w)!.settled ? 2 : 1))
     if (!coverJob.settled() && wait > 0) {
       let timer: ReturnType<typeof setTimeout> | undefined
       await Promise.race([coverJob.done, new Promise((r) => { timer = setTimeout(r, wait) })])
@@ -4337,6 +4810,19 @@ export async function setCover(w: Work, e: Engine, fields: readonly { key: strin
   return { set: ok.map((f) => f.key), unknown: fields.filter((f) => !known.has(f.key)).map((f) => f.key), known: [...known] }
 }
 
+/** 记下用户补录的缺失提交项或非正式表情清理指令（存 quick-fix.json；含 titleEn 时同步 cover.json）。 */
+export async function setQuickFix(w: Work, patch: QuickFixPatch): Promise<{ saved: QuickFixPatch; keys: string[] }> {
+  const saved = await mergeQuickFixFile(w.dir, patch)
+  if (patch.titleEn !== undefined && patch.titleEn.trim()) {
+    await mergeCoverFile(w.dir, { titleEn: patch.titleEn.trim() })
+    const nextCover = applyCoverValues(w.state.get().cover, { titleEn: patch.titleEn.trim() })
+    if (nextCover) w.state.apply({ op: 'set', fields: { cover: nextCover } })
+  }
+  const nextQf = applyQuickFixToState(w.state.get().quickFix, patch)
+  if (nextQf) w.state.apply({ op: 'set', fields: { quickFix: nextQf } })
+  return { saved, keys: Object.keys(patch) }
+}
+
 // ---------------------------------------------------------------- 交付
 
 export async function deliver(w: Work) {
@@ -4362,7 +4848,7 @@ export async function deliver(w: Work) {
     w.state.apply({ op: 'set', fields: { step: 'deliver', loopPaused: false } })
     await noteStage(w, 'deliver', t0)
     const fn = (await formatNotes(w)).formatNotes ?? []
-    const notes = [checkLine, ...(honest ? reviewLines(honest, 30).map((x) => `需要你复核：${x}`) : []), ...fn]
+    const notes = [checkLine, ...(honest ? reviewLines(honest, 30).map((x) => `需要你复核：${x}`) : []), ...fn, '提示：自己的文章在正式提交前，建议再通读自查一遍必交部件与内容细节。']
     return { files, ...(notes.length ? { formatNotes: notes } : {}), ...(honest ? { selfCheck: { pass: honest.pass, default: honest.default, review: honest.review.length } } : {}) }
   }
   const paper = await need<PaperRecord>(w, FILES.paper, '还没有读入论文')
@@ -4378,9 +4864,9 @@ export async function deliver(w: Work) {
   let wordMissing = false
   const pdf = path.join(w.dir, `${stem}（排好的）.pdf`)
   await fs.copyFile(path.join(w.dir, FILES.pdf), pdf)
-  // 自查分三类（P14 第 8 项）和交付前核对（第 6 项），以这一版成品为准
-  const honest = (await honestOf(w).catch(() => undefined)) ?? undefined
+  // 交付前核对（第 6 项）和自查分三类（P14 第 8 项），以这一版成品为准（先核对再归类，确保原稿问题同步写入 honest.json）
   const pf = (await load<Preflight>(w, FILES.preflight)) ?? (w.agentic ? await runPreflight(w, await engine()) : undefined)
+  const honest = (await honestOf(w).catch(() => undefined)) ?? undefined
   files.push({ path: pdf, description: `排好的论文 PDF：${honest ? honest.line : `${report.summary.pass} 项通过、${report.summary.fail} 项没过、${report.summary.unmeasured} 项没量`}` })
   try {
     const docx = path.join(w.dir, `${stem}（排好的）.docx`)
@@ -4414,13 +4900,14 @@ export async function deliver(w: Work) {
   await noteStage(w, 'deliver', t0)
   // 交付前核对没过的不悄悄交：写明哪几处（P14 第 6 项）
   const pfIssues = (pf?.issues ?? []).filter((x) => x.owner === 'typeset')
+  const pfSourceIssues = (pf?.issues ?? []).filter((x) => x.owner === 'source')
   const pfNotes = pf ? [
     ...(pfIssues.length ? [`交付前核对没过 ${pfIssues.length} 处（编号、文字层），时间到了没改完，请看：${pfIssues.slice(0, 8).map((x) => `${x.where === 'pdf' ? 'PDF' : 'Word'}${x.page ? ` 第 ${x.page} 页` : ''}：${x.what}`).join('；')}`] : []),
-    ...(pf.issues.filter((x) => x.owner === 'source').length ? [`原稿自己的编号问题 ${pf.issues.filter((x) => x.owner === 'source').length} 处（排版照原稿排的）：${pf.issues.filter((x) => x.owner === 'source').slice(0, 4).map((x) => x.what).join('；')}`] : []),
+    ...(pfSourceIssues.length ? [`原稿自身待核对问题${pfSourceIssues.length}处（排版不改原稿文字）：${pfSourceIssues.slice(0, 5).map((x) => x.what).join('；')}`] : []),
     ...(pf.notChecked?.length ? [`交付前核对有几样没查：${pf.notChecked.join('；')}`] : []),
   ] : ['交付前核对没做（缺排好的文档或对照表）']
   const fallbacks = ((await load<string[]>(w, FILES.fallbacks)) ?? []).map((x) => `退回旧做法：${x}`)
-  const notes = [...(honest ? [honest.line, ...reviewLines(honest, 30).map((x) => `需要你复核：${x}`)] : ['自查分类没做出来：下面的检查结果里“通过”的项也请你复核']), ...pfNotes, ...fallbacks, ...((await formatNotes(w)).formatNotes ?? []), ...textNotes(build), ...(wordMissing ? ['这一次没有导出 Word（排版时 Word 导出失败），只交了 PDF'] : [])]
+  const notes = [...(honest ? [honest.line, ...reviewLines(honest, 30).map((x) => `需要你复核：${x}`)] : ['自查分类没做出来：下面的检查结果里“通过”的项也请你复核']), ...pfNotes, ...fallbacks, ...((await formatNotes(w)).formatNotes ?? []), ...textNotes(build), ...(wordMissing ? ['这一次没有导出 Word（排版时 Word 导出失败），只交了 PDF'] : []), '提示：自己的文章在正式提交前，建议再通读自查一遍必交部件与内容细节。']
   const deliveredDoc = (await load<Doc>(w, FILES.docTypeset)) ?? (await load<Doc>(w, FILES.doc))
   return {
     files,
@@ -4475,6 +4962,26 @@ export async function formatNotes(w: Work): Promise<{ formatNotes?: string[] }> 
     const ns = a.chunks?.length ? a.chunks.filter((c) => c.notSpecified).map((c) => c.parts.join('、')) : a.notSpecified ? [a.label] : []
     if (ns.length) notes.push(`规范没写${ns.map((x) => `「${x}」`).join('')}的格式（代码在规范里没找到这几个部位的格式用语），按${rec.sample ? '范文实测和' : ''}通行做法排的`)
   }
+  if (rec.danglingRefs?.hasDangling) {
+    const d = rec.danglingRefs
+    const missingParts: string[] = []
+    if (d.danglingCover) missingParts.push('封面格式模板')
+    if (d.danglingDeclarations.length > 0) {
+      const shown = d.danglingDeclarations.slice(0, 3).map((x) => `《${x}》全文`).join('、')
+      missingParts.push(
+        d.danglingDeclarations.length > 3
+          ? `${d.danglingDeclarations.slice(0, 3).map((x) => `《${x}》`).join('、')}等${d.danglingDeclarations.length}份声明全文`
+          : shown,
+      )
+    }
+    const handlingParts: string[] = []
+    if (d.danglingCover) handlingParts.push('封面暂按通用版式排')
+    if (d.danglingDeclarations.length > 0) handlingParts.push('声明页未凭空编造正文')
+    if (d.missingMargins && !rec.sample) handlingParts.push('页边距暂按通行做法排')
+    notes.push(
+      `规范${rec.spec ? `《${rec.spec}》` : ''}提到了外部配套附件（${missingParts.join('、')}），本次未随附这些文件：${handlingParts.join('，')}；如需补齐可上传配套模板或让排版员联网检索补齐`,
+    )
+  }
   if (rec.spec && !(rec.sources?.spec ?? 0) && !Object.keys(rec.templateByArea ?? {}).length) notes.unshift(`规范“${rec.spec}”里没有拆出一项格式，整篇按${rec.sample ? '范文实测和' : ''}通行做法排的`)
   if (rec.ok === false && !notes.length) notes.push('拆格式没拆完，部分部位按范文实测和通行做法排的')
   return notes.length ? { formatNotes: notes } : {}
@@ -4526,7 +5033,7 @@ export function wordSectionVerdicts(e: Pick<Engine, 'PAPER'>, profile: Profile, 
  * 只帮我查交来的是 Word（SPEC 5.1）：没有页面可量，代码用 docx-format 读出 Word 里的实际格式，
  * 按八个部位派子 agent 对照格式清单逐项判断（过、不过、Word 里看不出来的算没量），代码汇总成检查结果。
  */
-export async function checkWord(w: Work, input: PaperInput, opts: { profile?: string; spec?: string; sample?: string; prepared?: boolean; until?: number } = {}) {
+export async function checkWord(w: Work, input: PaperInput, opts: { profile?: string; prepared?: boolean; until?: number } & FormatFiles = {}) {
   const e = await engine()
   const t0 = Date.now()
   await fs.mkdir(w.dir, { recursive: true })
@@ -4538,8 +5045,9 @@ export async function checkWord(w: Work, input: PaperInput, opts: { profile?: st
   let profile: Profile
   let format: { items: number; sources: Record<string, number>; summary: string; ms: number } | undefined
   if (opts.prepared) {
-    // 排版循环：格式是准备段定好的（拆的、复用的或选的内置档案），这里不再定一次，也不清准备段的账
-    profile = await need<Profile>(w, FILES.profile, '还没有定格式：先调用准备段')
+    // 排版循环：格式是准备段定好的（拆的、复用的或选的内置档案），这里不再定一次，也不清准备段的账；应用用户对分歧的选择
+    await need<Profile>(w, FILES.profile, '还没有定格式：先调用准备段')
+    profile = await profileOf(w)
     const rec = await load<FormatRecord>(w, FILES.format)
     if (rec) format = { items: profile.items.length, sources: rec.sources ?? {}, summary: `${rec.reused ? '复用了缓存；' : ''}共 ${profile.items.length} 项格式`, ms: rec.ms }
     w.state.apply({ op: 'set', fields: { step: 'verify', error: null, paper: { name: input.name, parts: [] } } })
@@ -4548,7 +5056,7 @@ export async function checkWord(w: Work, input: PaperInput, opts: { profile?: st
   w.state.apply({ op: 'set', fields: { step: 'format', error: null, asks: [], timeouts: undefined, paper: { name: input.name, parts: [] }, profile: { id: '', name: '', items: [] }, rounds: [freshRound('format', opts.spec ? AREAS.length : 0), freshRound('verify', 0)] } })
   w.state.apply({ op: 'output', output: undefined })
   if (opts.spec || opts.sample) {
-    format = await draftFormat(w, { ...(opts.spec ? { spec: opts.spec } : {}), ...(opts.sample ? { sample: opts.sample } : {}) })
+    format = await draftFormat(w, { ...formatFiles(opts) })
     profile = (await load<Profile>(w, FILES.profile))!
   } else {
     const id = opts.profile
@@ -4607,9 +5115,31 @@ export async function checkWord(w: Work, input: PaperInput, opts: { profile?: st
     const status = x && (x.status === 'pass' || x.status === 'fail') ? x.status : 'unmeasured'
     return { id: it.id, part: it.part, prop: it.prop, say: it.say, status, target, ...(x?.measured ? { measured: x.measured } : {}), why: x ? x.why : '子 agent 没交这一项（Word 里没有对照）' }
   })
+  // 确定性一致性护栏：消除明显自相矛盾的假通过（如一级标题编号已判不符，全文编号格式不能判通过；关键词整行加粗已判不符，同部位标签加粗不能拿“整行加粗”判通过）
+  const failedHeadingNums = items.filter((r) => r.status === 'fail' && r.prop === '编号格式' && /^(?:一|二|三|四)级标题$/.test(r.part))
+  if (failedHeadingNums.length) {
+    for (const r of items) {
+      if (r.part === '全文' && r.prop === '编号格式' && r.status === 'pass') {
+        r.status = 'fail'
+        r.why = `与${failedHeadingNums.map((x) => `${x.part}编号不符`).join('、')}矛盾：${failedHeadingNums[0]!.why ?? failedHeadingNums[0]!.measured ?? '各级标题编号体例不统一'}`
+      }
+    }
+  }
+  const kwWholeBoldFail = items.find(
+    (r) => r.part === '关键词' && r.prop === '加粗' && r.status === 'fail' && /整行加粗|整段(?:直接)?加粗/.test(`${r.measured ?? ''} ${r.why ?? ''}`),
+  )
+  if (kwWholeBoldFail) {
+    for (const r of items) {
+      if (r.part === '关键词' && r.prop === '加粗' && r.status === 'pass' && /整行加粗|整段(?:直接)?加粗/.test(`${r.measured ?? ''} ${r.why ?? ''}`)) {
+        r.status = 'fail'
+        r.why = `关键词整行均被加粗（未做到仅标签加粗、词条不加粗），与规范要求不符（${kwWholeBoldFail.why ?? kwWholeBoldFail.measured ?? ''}）`
+      }
+    }
+  }
   const summary = { pass: 0, fail: 0, unmeasured: 0 }
   for (const r of items) summary[r.status] += 1
-  const report = { profile: profile.id, pages: 0, summary, items, labeling: 'agent', parts: {}, unlabeled: 0, ms: Date.now() - t0 } as CheckReport
+  const runInIssue = auditWordRunInHeadings(e, docxCopy)
+  const report = { profile: profile.id, pages: 0, summary, items, labeling: 'agent', parts: {}, unlabeled: 0, ...(runInIssue ? { pageIssues: [runInIssue] } : {}), ms: Date.now() - t0 } as CheckReport
   await save(w, FILES.check, report)
   // 每个部位的对照记录（和自测同一个约定）
   const dir = await ensureStageDir(w, 'selftest')
@@ -4819,7 +5349,7 @@ export function decide(w: Work, choices: readonly { ask: string; option: string 
     w.state.apply({ op: 'ask', ask: { ...ask, chosen: opt.id } })
     done.push({ ask: ask.id, option: opt.id, label: opt.label })
   }
-  const rebuild = done.some((d) => d.ask.startsWith('label-') || d.ask.startsWith('fmt-') || d.ask.startsWith('unsure-'))
+  const rebuild = done.some((d) => d.ask.startsWith('label-') || d.ask.startsWith('fmt-') || d.ask.startsWith('unsure-') || d.ask.startsWith('struct-'))
   return { recorded: done, unknown: bad, rebuild, open: w.state.get().asks.filter((a) => !a.chosen).map((a) => ({ id: a.id, title: a.title, options: a.options })) }
 }
 

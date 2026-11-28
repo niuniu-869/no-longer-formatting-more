@@ -7,6 +7,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+/** 无独立粗体字库的中文字体生成的合成粗体 PostScript 名称后缀（pdf.ts 据此注入 Word 同款 2 Tr 描边加粗）。 */
+export const SYNTH_BOLD_SUFFIX = '-NlfmBold'
+
 export interface FontFiles {
   regular: string
   bold?: string
@@ -1208,6 +1211,314 @@ export function stripDuplicateKangxiCmap(buf: Buffer): Buffer | undefined {
 }
 
 const pdfFontCache = new Map<string, string>()
+const synthBoldFontCache = new Map<string, string | null>()
+
+interface SfntTable {
+  tag: string
+  data: Buffer
+}
+
+function encodeUtf16BE(str: string): Buffer {
+  const buf = Buffer.alloc(str.length * 2)
+  for (let i = 0; i < str.length; i++) buf.writeUInt16BE(str.charCodeAt(i), i * 2)
+  return buf
+}
+
+function encodeMacAscii(str: string): Buffer {
+  const bytes: number[] = []
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    bytes.push(code >= 0x20 && code <= 0x7e ? code : 0x5f)
+  }
+  return Buffer.from(bytes)
+}
+
+function sanitizePsName(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]+/g, '').replace(/-+$/g, '')
+  const base = cleaned || 'NlfmFont'
+  const maxBase = 63 - SYNTH_BOLD_SUFFIX.length
+  return `${base.slice(0, Math.max(1, maxBase))}${SYNTH_BOLD_SUFFIX}`
+}
+
+function rebuildNameTableForBold(nameBuf: Buffer, fallbackStem: string): Buffer | undefined {
+  if (nameBuf.length < 6) return undefined
+  const count = nameBuf.readUInt16BE(2)
+  const stringOffset = nameBuf.readUInt16BE(4)
+  const maxRecords = Math.min(count, Math.floor((nameBuf.length - 6) / 12))
+  if (maxRecords <= 0) return undefined
+
+  interface Rec {
+    platformID: number
+    encodingID: number
+    languageID: number
+    nameID: number
+    bytes: Buffer
+  }
+  const recs: Rec[] = []
+  let psBase = ''
+  let hasPsWin = false
+  let hasPsMac = false
+
+  for (let i = 0; i < maxRecords; i++) {
+    const p = 6 + i * 12
+    const platformID = nameBuf.readUInt16BE(p)
+    const encodingID = nameBuf.readUInt16BE(p + 2)
+    const languageID = nameBuf.readUInt16BE(p + 4)
+    const nameID = nameBuf.readUInt16BE(p + 6)
+    const len = nameBuf.readUInt16BE(p + 8)
+    const off = nameBuf.readUInt16BE(p + 10)
+    const start = stringOffset + off
+    if (start < 0 || len < 0 || start + len > nameBuf.length) continue
+    const rawSlice = nameBuf.subarray(start, start + len)
+    if (nameID === 6 && !psBase) {
+      const dec = decodeNameBytes(nameBuf, start, len, platformID, encodingID)
+      if (dec) psBase = dec
+    }
+    if (nameID === 1 && !psBase) {
+      const dec = decodeNameBytes(nameBuf, start, len, platformID, encodingID)
+      if (dec && /^[A-Za-z0-9\s_-]+$/.test(dec)) psBase = dec
+    }
+    recs.push({ platformID, encodingID, languageID, nameID, bytes: Buffer.from(rawSlice) })
+  }
+
+  const psName = sanitizePsName(psBase || fallbackStem)
+  const encodeFor = (platformID: number, encodingID: number, text: string): Buffer | undefined => {
+    if (platformID === 0 || platformID === 3) return encodeUtf16BE(text)
+    if (platformID === 1 && encodingID === 0) return encodeMacAscii(text)
+    return undefined
+  }
+
+  for (const r of recs) {
+    if (r.nameID === 2 || r.nameID === 17) {
+      const enc = encodeFor(r.platformID, r.encodingID, 'Bold')
+      if (enc) r.bytes = enc
+    } else if (r.nameID === 4) {
+      const dec = decodeNameBytes(r.bytes, 0, r.bytes.length, r.platformID, r.encodingID)
+      if (dec && !dec.includes('NlfmBold')) {
+        const enc = encodeFor(r.platformID, r.encodingID, `${dec} NlfmBold`)
+        if (enc) r.bytes = enc
+      }
+    } else if (r.nameID === 6) {
+      const enc = encodeFor(r.platformID, r.encodingID, psName)
+      if (enc) r.bytes = enc
+      if (r.platformID === 3) hasPsWin = true
+      if (r.platformID === 1) hasPsMac = true
+    }
+  }
+
+  if (!hasPsWin) recs.push({ platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 6, bytes: encodeUtf16BE(psName) })
+  if (!hasPsMac) recs.push({ platformID: 1, encodingID: 0, languageID: 0, nameID: 6, bytes: encodeMacAscii(psName) })
+
+  // OpenType name 表要求记录按 (platformID, encodingID, languageID, nameID) 严格升序且去重
+  recs.sort(
+    (a, b) =>
+      a.platformID - b.platformID ||
+      a.encodingID - b.encodingID ||
+      a.languageID - b.languageID ||
+      a.nameID - b.nameID,
+  )
+  const deduped: Rec[] = []
+  for (const r of recs) {
+    const prev = deduped.at(-1)
+    if (
+      prev &&
+      prev.platformID === r.platformID &&
+      prev.encodingID === r.encodingID &&
+      prev.languageID === r.languageID &&
+      prev.nameID === r.nameID
+    ) {
+      deduped[deduped.length - 1] = r
+    } else {
+      deduped.push(r)
+    }
+  }
+
+  const headerSize = 6 + deduped.length * 12
+  const strChunks: Buffer[] = []
+  let strCursor = 0
+  const recBuf = Buffer.alloc(headerSize)
+  recBuf.writeUInt16BE(0, 0) // format 0
+  recBuf.writeUInt16BE(deduped.length, 2)
+  recBuf.writeUInt16BE(headerSize, 4)
+
+  deduped.forEach((r, idx) => {
+    const p = 6 + idx * 12
+    recBuf.writeUInt16BE(r.platformID, p)
+    recBuf.writeUInt16BE(r.encodingID, p + 2)
+    recBuf.writeUInt16BE(r.languageID, p + 4)
+    recBuf.writeUInt16BE(r.nameID, p + 6)
+    recBuf.writeUInt16BE(r.bytes.length, p + 8)
+    recBuf.writeUInt16BE(strCursor, p + 10)
+    strChunks.push(r.bytes)
+    strCursor += r.bytes.length
+  })
+
+  return Buffer.concat([recBuf, ...strChunks])
+}
+
+/**
+ * 从单字体 TTF/OTF 或 TTC/OTC 合集的第 0 号字面提取单字体 SFNT，并改写 OS/2、head、name 元数据为 Bold（后缀 -NlfmBold）：
+ * - 轮廓与字宽度量表 100% 保持原样，确保排版基线/断行/分页 0 偏差；
+ * - 让 Chromium Skia 将其作为原生 Bold 字库嵌入为单一 CID TrueType 子集，彻底消除合成粗体引发的 Type 3 字体爆炸；
+ * - 同时剥离共享 GID 的康熙部首码位。
+ */
+export function buildSyntheticBoldSfnt(buf: Buffer, fallbackStem = 'NlfmFont'): Buffer | undefined {
+  if (buf.length < 16) return undefined
+  let faceOffset = 0
+  if (buf.toString('latin1', 0, 4) === 'ttcf') {
+    if (buf.length < 16) return undefined
+    const numFonts = buf.readUInt32BE(8)
+    if (numFonts < 1 || 12 + 4 > buf.length) return undefined
+    faceOffset = buf.readUInt32BE(12)
+  }
+  if (faceOffset < 0 || faceOffset + 12 > buf.length) return undefined
+  const sfntVersion = buf.readUInt32BE(faceOffset)
+  if (!VALID_SFNT_MAGICS.has(sfntVersion)) return undefined
+  const numTables = buf.readUInt16BE(faceOffset + 4)
+  if (numTables === 0 || numTables > 256 || faceOffset + 12 + numTables * 16 > buf.length) return undefined
+
+  const tables: SfntTable[] = []
+  let hasHead = false
+  let hasOs2 = false
+  let hasName = false
+
+  for (let i = 0; i < numTables; i++) {
+    const p = faceOffset + 12 + i * 16
+    const tag = buf.toString('latin1', p, p + 4)
+    const off = buf.readUInt32BE(p + 8)
+    const len = buf.readUInt32BE(p + 12)
+    if (off + len > buf.length) return undefined
+    // 跳过旧数字签名表 DSIG（修改元数据后签名会失效，部分阅读器对失效 DSIG 敏感）
+    if (tag === 'DSIG') continue
+    const data = Buffer.from(buf.subarray(off, off + len))
+    if (tag === 'head') hasHead = true
+    else if (tag === 'OS/2') hasOs2 = true
+    else if (tag === 'name') hasName = true
+    tables.push({ tag, data })
+  }
+  if (!hasHead || !hasOs2 || !hasName) return undefined
+
+  for (const t of tables) {
+    if (t.tag === 'OS/2' && t.data.length >= 64) {
+      t.data.writeUInt16BE(700, 4) // usWeightClass = Bold
+      const fsSel = t.data.readUInt16BE(62)
+      t.data.writeUInt16BE((fsSel & ~0x0040) | 0x0020, 62) // clear REGULAR, set BOLD
+    } else if (t.tag === 'head' && t.data.length >= 54) {
+      t.data.writeUInt32BE(0, 8) // checkSumAdjustment 清零待重算
+      const macStyle = t.data.readUInt16BE(44)
+      t.data.writeUInt16BE(macStyle | 0x0001, 44) // set Bold bit
+    } else if (t.tag === 'name') {
+      const rebuilt = rebuildNameTableForBold(t.data, fallbackStem)
+      if (!rebuilt) return undefined
+      t.data = rebuilt
+    }
+  }
+
+  tables.sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0))
+  const n = tables.length
+  const maxPow2 = 1 << Math.floor(Math.log2(n))
+  const searchRange = maxPow2 * 16
+  const entrySelector = Math.floor(Math.log2(n))
+  const rangeShift = n * 16 - searchRange
+
+  const headerLen = 12 + n * 16
+  let cursor = headerLen
+  const offsets: number[] = []
+  for (const t of tables) {
+    offsets.push(cursor)
+    cursor += (t.data.length + 3) & ~3
+  }
+
+  const out = Buffer.alloc(cursor)
+  out.writeUInt32BE(sfntVersion, 0)
+  out.writeUInt16BE(n, 4)
+  out.writeUInt16BE(searchRange, 6)
+  out.writeUInt16BE(entrySelector, 8)
+  out.writeUInt16BE(rangeShift, 10)
+
+  let headOff = -1
+  let headLen = 0
+  let headDirPos = -1
+  tables.forEach((t, idx) => {
+    const dirPos = 12 + idx * 16
+    const off = offsets[idx]!
+    t.data.copy(out, off)
+    const csum = sfntChecksum(out, off, t.data.length)
+    out.write(t.tag, dirPos, 4, 'latin1')
+    out.writeUInt32BE(csum, dirPos + 4)
+    out.writeUInt32BE(off, dirPos + 8)
+    out.writeUInt32BE(t.data.length, dirPos + 12)
+    if (t.tag === 'head') {
+      headOff = off
+      headLen = t.data.length
+      headDirPos = dirPos
+    }
+  })
+
+  if (headOff >= 0 && headLen >= 12) {
+    out.writeUInt32BE(0, headOff + 8)
+    if (headDirPos >= 0) out.writeUInt32BE(sfntChecksum(out, headOff, headLen), headDirPos + 4)
+    const total = sfntChecksum(out, 0, out.length)
+    out.writeUInt32BE((0xb1b0afba - total) >>> 0, headOff + 8)
+  }
+
+  return stripDuplicateKangxiCmap(out) ?? out
+}
+
+/**
+ * 为缺失独立粗体文件的字体生成并缓存 `-NlfmBold` 单字体 TTF/OTF 副本。
+ * 这样 Chromium 打印 PDF 时会将加粗文字嵌入为单一 CID TrueType 子集而非数百个 Type 3 字体。
+ */
+export function syntheticBoldFontFileForPdf(regularFilePath: string): string | undefined {
+  if (!regularFilePath) return undefined
+  let realPath: string
+  let st: fs.Stats
+  try {
+    realPath = fs.realpathSync(regularFilePath)
+    st = fs.statSync(realPath)
+    if (!st.isFile() || st.size < 32) return undefined
+  } catch {
+    return undefined
+  }
+
+  const cacheKey = `bold:${realPath}:${st.size}:${st.mtimeMs}`
+  const cached = synthBoldFontCache.get(cacheKey)
+  if (cached !== undefined) {
+    if (cached && fs.existsSync(cached)) return cached
+    if (cached === null) return undefined
+  }
+
+  try {
+    const raw = fs.readFileSync(realPath)
+    const stem = path.basename(realPath, path.extname(realPath))
+    const built = buildSyntheticBoldSfnt(raw, stem)
+    if (!built) {
+      synthBoldFontCache.set(cacheKey, null)
+      return undefined
+    }
+    const isOtf = built.readUInt32BE(0) === 0x4f54544f
+    const cacheDir = path.join(os.tmpdir(), `nlfm-bold-fonts-${process.getuid?.() ?? 0}`)
+    fs.mkdirSync(cacheDir, { recursive: true })
+    const hash = createHash('sha1').update(cacheKey).digest('hex').slice(0, 12)
+    const outFile = path.join(cacheDir, `${hash}-${stem}-nlfmbold${isOtf ? '.otf' : '.ttf'}`)
+    if (!fs.existsSync(outFile)) {
+      const tmpFile = `${outFile}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+      fs.writeFileSync(tmpFile, built, { mode: 0o644 })
+      fs.renameSync(tmpFile, outFile)
+    }
+    synthBoldFontCache.set(cacheKey, outFile)
+    return outFile
+  } catch {
+    synthBoldFontCache.set(cacheKey, null)
+    return undefined
+  }
+}
+
+/** 返回 PDF 渲染时 `font-weight: 700` 应绑定的字库文件：优先原生粗体，缺失时生成 `-NlfmBold` 单字体避免 Type 3 爆炸。 */
+export function boldFaceFileForPdf(files: Pick<FontFiles, 'regular' | 'bold'>): string | undefined {
+  if (files.bold) return fontFileForPdf(files.bold)
+  return syntheticBoldFontFileForPdf(files.regular)
+}
 
 /**
  * 返回可供 Chromium 打印 PDF 使用的本地字库路径：

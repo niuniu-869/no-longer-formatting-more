@@ -276,7 +276,7 @@ export function presence(profile: Profile, part: '页眉' | '页码', warnings: 
       if (!name) continue
       if (name === '每页') out.groups.push('front', 'main')
       else if (name === '前置部分') out.groups.push('front')
-      else if (name === '正文部分' || name === '正文和后置部分' || name === '主体部分') out.groups.push('main')
+      else if (name === '正文部分' || name === '正文和后置部分' || name === '主体部分' || name === '正文') out.groups.push('main')
       else {
         const kinds = orderKinds(name)?.filter((k): k is PartKind => k !== 'title-zh' && k !== 'title-en')
         if (kinds?.length) out.kinds.push(...kinds)

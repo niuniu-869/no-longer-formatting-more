@@ -230,13 +230,15 @@ export function isStepPauseState(s: SessionState | undefined, running: boolean):
   return false
 }
 
-export function resolvePanelBtnLabel(mode: Mode, opts: { running: boolean; ready: boolean; stepWaiting?: boolean }): string {
+export function resolvePanelBtnLabel(mode: Mode, opts: { running: boolean; ready: boolean; stepWaiting?: boolean; paused?: boolean }): string {
   if (mode === 'check') {
     if (opts.running) return '检查中·看报告'
+    if (opts.paused) return '已暂停·看报告'
     if (opts.ready) return '查好了·看报告'
     return '检查报告'
   }
   if (opts.running) return '排版中·看面板'
+  if (opts.paused) return '已暂停·看面板'
   if (opts.ready) return '排好了·看面板'
   if (mode === 'step' && opts.stepWaiting) return '请确认·看面板'
   return '排版面板'
@@ -259,6 +261,7 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
     const [stopping, setStopping] = useState(false)
     const [doneReady, setDoneReady] = useState(false)
     const [stepWaiting, setStepWaiting] = useState(false)
+    const [pausedState, setPausedState] = useState(false)
     const [stageActive, setStageActive] = useState(false)
     const [retryPrompt, setRetryPrompt] = useState('')
     const [retryingNow, setRetryingNow] = useState(false)
@@ -287,6 +290,7 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
       if (!sessionId || !mode) {
         setDoneReady(false)
         setStepWaiting(false)
+        setPausedState(false)
         setStageActive(false)
         setRetryPrompt('')
         setRetryingNow(false)
@@ -295,6 +299,7 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
       if (running) {
         setDoneReady(false)
         setStepWaiting(false)
+        setPausedState(false)
         setStageActive(false)
         setRetryPrompt('')
         setRetryingNow(false)
@@ -305,14 +310,13 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
       const syncFromState = (s: SessionState | undefined) => {
         if (!s) return
         latest = s
-        setDoneReady(isDeliveredState(s, false))
-        setStepWaiting(isStepPauseState(s, false))
-        setStageActive(Boolean(s.activeStage))
         const rb = retryBannerOf(s, { sessionRunning: false })
+        const isPaused = rb?.kind === 'paused'
+        setPausedState(isPaused)
+        setDoneReady(!isPaused && isDeliveredState(s, false))
+        setStepWaiting(!isPaused && isStepPauseState(s, false))
+        setStageActive(Boolean(s.activeStage))
         setRetryPrompt(rb && rb.kind !== 'paused' ? rb.prompt : '')
-      }
-      if (typeof document !== 'undefined' && document.querySelector('[data-nlfm-card-download]')) {
-        setDoneReady(true)
       }
       if (typeof fetch === 'function') {
         fetch(api(`state?session=${encodeURIComponent(sessionId)}&mode=${mode}`))
@@ -470,12 +474,13 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
       if (triggerHostNewSession()) e.preventDefault()
     }
 
-    const readyHighlight = !liveRunning && (deliveredHint === true || doneReady)
-    const waitingPause = !liveRunning && !readyHighlight && (stepWaitingHint === true || stepWaiting)
+    const readyHighlight = !liveRunning && !pausedState && (deliveredHint === true || doneReady)
+    const waitingPause = !liveRunning && !pausedState && !readyHighlight && (stepWaitingHint === true || stepWaiting)
     const panelBtnLabel = resolvePanelBtnLabel(mode, {
       running: liveRunning,
       ready: readyHighlight,
       stepWaiting: waitingPause,
+      paused: !liveRunning && pausedState,
     })
 
     return createElement(

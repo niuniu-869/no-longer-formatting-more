@@ -214,7 +214,7 @@ function html(boxes: readonly FixedBox[], images: readonly FixedImage[], pages: 
     'b{font-weight:700}',
     // 图按档案给的框排满（同 Word 模板：图的大小是定死的，长宽比不同时会拉伸）
     'img.fx-img{position:absolute;display:block}',
-    '.nlfm-custom-page{position:relative;width:100%;height:100%;overflow:hidden}',
+    '.nlfm-custom-page{position:relative;box-sizing:border-box;width:100%;height:100%;overflow:hidden;font-size:120px;line-height:1.5}',
   ]
   const extra = extraCss(faces)
   if (extra) rules.push(extra)

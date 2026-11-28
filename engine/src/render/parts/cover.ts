@@ -156,7 +156,7 @@ export function coverFromMeta(spec: CoverSpec, meta: Doc['meta'], page: number):
     const s = spec.slots['degree-type']
     if (s) add('degree-type', `${l ?? ''}${meta.degreeType}${r ?? ''}`, `${esc(l ?? '')}${spacedHtml(meta.degreeType, s.size, s.sep)}${esc(r ?? '')}`)
   } else if (spec.slots['degree-type']) warnings.push('封面没有学位类别（meta.degreeType：学术学位或专业学位），本年度模板要求注明一项；这一行没排')
-  if (meta.title) add('title', meta.title)
+  if (meta.title) for (const line of meta.title.split('\n').map((s) => s.trim()).filter(Boolean)) add('title', line)
   else missing.push('论文题目')
   if (meta.titleEn) for (const line of meta.titleEn.split('\n')) add('title-en', line.trim())
   else missing.push('英文题目')

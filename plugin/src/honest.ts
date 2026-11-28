@@ -11,7 +11,7 @@ import type { CheckReport, FlowEntry, FormatItem, Profile } from './engine.ts'
 import { areaOfPart, FRAME_MEASURED } from './formatting.ts'
 import { partName } from './groups.ts'
 import type { GroupId } from './groups.ts'
-import type { DroppedItem } from './normalize.ts'
+import { type DroppedItem, refHeadingOrLabelKind } from './normalize.ts'
 
 export type HonestKind = 'pass' | 'default' | 'review'
 
@@ -58,6 +58,62 @@ export interface HonestInput {
   formatProfile?: readonly FormatItem[]
   /** 排版器生成的页面提醒（如页眉缺少论文题目、擦除了占位词）：有这类提醒的部位属性不能静默标成“核对通过”（P17a 第 13 项）。 */
   engineReview?: readonly { page?: number; where: string; what: string }[]
+  /** 成品页表（用于准确识别前置后置部件是否真实生成及所在页码）。 */
+  pageTable?: readonly { page: number; group?: string; kind?: string; blank?: boolean }[]
+  /** 交付前核对检出的问题（其中 owner='source' 的原稿问题同步并入 review 清单供用户查看）。 */
+  preflightIssues?: readonly { check: string; where?: 'pdf' | 'word'; what: string; page?: number; pages?: number[]; owner: 'typeset' | 'source' }[]
+}
+
+/** 章节/前置后置独立部件：若成品中完全未生成，绝不能说“排了”。 */
+const SECTION_PARTS: ReadonlySet<string> = new Set([
+  '封面', '题名页', '声明页', '书脊', '中文摘要', '英文摘要', '目录', '英文目录',
+  '图表清单', '符号说明', '致谢', '附录', '成果清单', '参考文献',
+])
+
+/** 局部版面元素：若成品中未出现该元素，绝不能说“排了”。 */
+const ELEMENT_PARTS: ReadonlySet<string> = new Set([
+  '表题', '表格', '表内文字', '表注', '图题', '图', '图注', '脚注', '引用标注', '公式', '关键词',
+  '二级标题', '三级标题', '四级标题',
+])
+
+/** 纯内容或体例类属性（即使该部位存在，也属于内容/体例要求，不应说“排了，但检查器量不到”）。 */
+const CONTENT_PROPS: ReadonlySet<string> = new Set([
+  '内容', '编号格式', '顺序', '字数', '数量', '语言', '著录标准', '颜色', '页码格式', '单双面', '分栏', '其他',
+])
+
+const PART_TO_PAGE_KIND: Readonly<Record<string, string>> = {
+  封面: 'cover',
+  题名页: 'title-page',
+  声明页: 'declaration',
+  中文摘要: 'abstract-zh',
+  英文摘要: 'abstract-en',
+  目录: 'toc',
+  英文目录: 'toc-en',
+  参考文献: 'references',
+  致谢: 'acknowledgements',
+  附录: 'appendix',
+  成果清单: 'achievements',
+}
+
+function mapEngineReviewTarget(where: string): { part: string; prop: string; say: string } {
+  const w = where.trim()
+  if (/^中文摘要/.test(w)) return { part: '中文摘要', prop: '其他', say: '中文摘要：篇幅与分页核对' }
+  if (/^英文摘要/.test(w)) return { part: '英文摘要', prop: '其他', say: '英文摘要：篇幅与分页核对' }
+  if (/^关键词/.test(w)) return { part: '关键词', prop: '其他', say: '关键词：版面核对' }
+  if (/^(?:图题|图名)/.test(w)) return { part: '图题', prop: '位置', say: w.includes('「') ? w : '图名：版面核对' }
+  if (/^(?:表题|表名)/.test(w)) return { part: '表题', prop: '位置', say: w.includes('「') ? w : '表名：版面核对' }
+  if (/^封面/.test(w)) return { part: '封面', prop: '内容', say: w.includes('「') ? w : '封面：栏目版面核对' }
+  if (/^题名页/.test(w)) return { part: '题名页', prop: '内容', say: w.includes('「') ? w : '题名页：栏目版面核对' }
+  if (/^声明/.test(w)) return { part: '声明页', prop: '内容', say: w.includes('「') ? w : '声明页：版面核对' }
+  if (/^页眉/.test(w)) return { part: '页眉', prop: '内容', say: '页眉：内容核对' }
+  if (/^页码/.test(w)) return { part: '页码', prop: '页码格式', say: '页码：版面核对' }
+  if (/^英文目录/.test(w)) return { part: '英文目录', prop: '其他', say: '英文目录：版面核对' }
+  if (/^目录/.test(w)) return { part: '目录', prop: '其他', say: '目录：版面核对' }
+  if (/^参考文献/.test(w)) return { part: '参考文献', prop: '其他', say: '参考文献：版面核对' }
+  if (/^致谢/.test(w)) return { part: '致谢', prop: '其他', say: '致谢：版面核对' }
+  if (/^附录/.test(w)) return { part: '附录', prop: '其他', say: '附录：版面核对' }
+  if (/^(?:有一行|基线|正文)/.test(w)) return { part: '正文', prop: '字体', say: '正文：版面文字核对' }
+  return { part: '正文', prop: '其他', say: `${w || '正文'}：版面核对` }
 }
 
 /** 档案里一项的位置（同 stages.ts 的 placeOf）。 */
@@ -69,11 +125,22 @@ const fromOf = (it: FormatItem): ReviewItem['from'] =>
 const sayOf = (it: FormatItem) => `${partName(it.part)}${it.slot ? `（${it.slot}）` : ''}：${String(it.say ?? it.value)}`
 
 /** 一条量法结果说的是哪几页：不过的那几处；没有就是这个部位排在哪几页。 */
-function pagesFor(part: string, r: CheckReport['items'][number] | undefined, map: readonly FlowEntry[] | undefined): number[] {
+function pagesFor(
+  part: string,
+  r: CheckReport['items'][number] | undefined,
+  map: readonly FlowEntry[] | undefined,
+  pageTable?: readonly { page: number; group?: string; kind?: string; blank?: boolean }[],
+): number[] {
   const where = [...new Set((r?.where ?? []).map((x) => x.page))]
   if (where.length) return where.sort((a, b) => a - b).slice(0, 12)
   const pages = new Set<number>()
   for (const e of map ?? []) if (e.part === part) for (const s of e.segments) pages.add(s.page)
+  if (!pages.size && pageTable?.length) {
+    const kind = PART_TO_PAGE_KIND[part]
+    if (kind) {
+      for (const pt of pageTable) if (!pt.blank && pt.kind === kind) pages.add(pt.page)
+    }
+  }
   return [...pages].sort((a, b) => a - b).slice(0, 12)
 }
 
@@ -127,6 +194,7 @@ export function classify(input: HonestInput): Honest {
       if ((pi.kind === 'missing-header' || pi.kind === 'extra-header') && it.part === '页眉' && (it.prop === '起始规则' || it.prop === '内容')) return { why: pi.message, pages: pi.pages }
       if (pi.kind === 'duplicate-declaration' && it.part === '声明页') return { why: pi.message, pages: pi.pages }
       if (pi.kind === 'part-order' && it.part === '全文' && (it.prop === '顺序' || it.prop === '其他')) return { why: pi.message, pages: pi.pages }
+      if (pi.kind === 'run-in-heading' && ((it.part === '四级标题' && it.prop === '编号格式') || (it.part === '全文' && it.prop === '编号格式'))) return { why: pi.message, pages: pi.pages }
     }
     if (it.part === '页眉' && it.prop === '内容') {
       const er = (input.engineReview ?? []).find((x) => x.where.startsWith('页眉'))
@@ -135,25 +203,56 @@ export function classify(input: HonestInput): Honest {
     return undefined
   }
   const coveredPageIssues = new Set<string>()
+  const hasDocEvidence =
+    map !== undefined ||
+    (input.pageTable !== undefined && input.pageTable.length > 0) ||
+    (report?.parts !== undefined && Object.keys(report.parts).length > 0)
+  const partPresence = (it: FormatItem, r: CheckReport['items'][number] | undefined): 'present' | 'missing-section' | 'missing-element' | 'missing-subitem' => {
+    const rWhy = r?.why ?? ''
+    const hasPages = pagesFor(it.part, r, map, input.pageTable).length > 0
+    const hasPartLines = (report?.parts?.[it.part] ?? 0) > 0
+    const hasMeasuredSibling = (report?.items ?? []).some(
+      (x) => x.part === it.part && (((x as { samples?: number }).samples ?? 0) > 0 || x.status === 'pass' || x.status === 'fail'),
+    )
+    const partExists = hasPages || hasPartLines || hasMeasuredSibling
+    if (/没有认出上标的引用标注|没有英文文献条目|没有认出带(?:括号)?编号的独立公式/.test(rWhy)) return 'missing-element'
+    if (/这份\s*PDF\s*里没有认出|没有认出前置部分|没有这一部分/.test(rWhy)) {
+      if (partExists) return 'missing-subitem'
+      return SECTION_PARTS.has(it.part) ? 'missing-section' : 'missing-element'
+    }
+    if (
+      it.part === '引用标注' &&
+      (report?.items ?? []).some((x) => x.part === '引用标注' && /没有认出上标的引用标注/.test(x.why ?? '')) &&
+      !hasMeasuredSibling
+    ) {
+      return 'missing-element'
+    }
+    if (!hasDocEvidence) return 'present'
+    if (!partExists) {
+      if (SECTION_PARTS.has(it.part)) return 'missing-section'
+      if (ELEMENT_PARTS.has(it.part) && it.part !== '引用标注') return 'missing-element'
+    }
+    return 'present'
+  }
   for (const it of profile.items) {
     const r = results.get(it.id)
     const from = fromOf(it)
-    const pages = () => pagesFor(it.part, r, map)
+    const pages = () => pagesFor(it.part, r, map, input.pageTable)
     const ref = it.source.kind === 'spec' ? { clause: it.source.ref.clause, quote: it.source.ref.quote } : {}
     if (from === 'area') {
       // 通行做法：这个部位没拆完、或规范这一项没拆出来的，不能说“规范没写”
       if (unprovided.has(areaOfPart(it.part)) || droppedAt.has(`${it.part}|${it.prop}`) || missedAt.has(placeOf(it))) continue
       if (rejectedAreas.has(areaOfPart(it.part)) && it.prop !== '其他') {
-        review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: rejectedWhy, pages: pagesFor(it.part, results.get(it.id), map), from: 'area' })
+        review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: rejectedWhy, pages: pagesFor(it.part, results.get(it.id), map, input.pageTable), from: 'area' })
         continue
       }
       // 这一位置本身没有规范项，但同一部位同一属性规范写了（写在排版器用不上的小名、级别上）：成品按通行做法排的，要你对照规范看
       if (it.prop !== '其他' && writtenAt.has(`${it.part}|${it.prop}`) && !profile.items.some((x) => x !== it && x.source.kind !== 'default' && placeOf(x) === placeOf(it))) {
-        review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: input.checkOnly ? '规范对这一项有写法（写在检查器用不上的位置上），这一项是按通行做法查的，请对照规范看' : '规范对这一项有写法（写在排版器用不上的位置上），成品按通行做法排的，请对照规范看', pages: pagesFor(it.part, results.get(it.id), map), from: 'area' })
+        review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: input.checkOnly ? '规范对这一项有写法（写在检查器用不上的位置上），这一项是按通行做法查的，请对照规范看' : '规范对这一项有写法（写在排版器用不上的位置上），成品按通行做法排的，请对照规范看', pages: pagesFor(it.part, results.get(it.id), map, input.pageTable), from: 'area' })
         continue
       }
       if (templateNote && SAMPLE_MEASURABLE.has(`${it.part}|${it.prop}`) && !it.slot && !it.pair && it.level === undefined && !profile.items.some((x) => x !== it && x.source.kind !== 'default' && placeOf(x) === placeOf(it))) {
-        review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: `交了${templateNote}，代码没从上面量出这一项（认不出这一部分），${input.checkOnly ? '这一项是按通行做法查的' : '成品按通行做法排的'}，请对照${templateNote}看`, pages: pagesFor(it.part, results.get(it.id), map), from: 'area' })
+        review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: `交了${templateNote}，代码没从上面量出这一项（认不出这一部分），${input.checkOnly ? '这一项是按通行做法查的' : '成品按通行做法排的'}，请对照${templateNote}看`, pages: pagesFor(it.part, results.get(it.id), map, input.pageTable), from: 'area' })
         continue
       }
       defaultIds.push(it.id)
@@ -166,8 +265,34 @@ export function classify(input: HonestInput): Honest {
       add('同一位置的字体在规范里另有写法（未并进这一版成品），字重随范文实测一并请对照规范复核')
       continue
     }
+    const refKind = refHeadingOrLabelKind(it)
+    if (refKind === 'colon-label') {
+      add('规范要求以带冒号的“参考文献：”作为前置标识行，当前按章节标题排版，请对照规范人工核对')
+      continue
+    }
+    if (refKind === 'section-title' && !it.slot && it.prop !== '其他') {
+      add('规范这一项描述的是参考文献标题而非文献条目，未带标题位置标记，请对照规范核对标题版式')
+      continue
+    }
+    const presence = partPresence(it, r)
+    if (presence === 'missing-section' && (!r || r.status === 'unmeasured')) {
+      add(input.checkOnly ? '文档中没有检出这一部分内容，无法自动核验，请对照规范核对' : '原稿或模板没有这一部分内容，成品未生成，提交前请对照规范补齐')
+      continue
+    }
+    if (presence === 'missing-element' && (!r || r.status === 'unmeasured')) {
+      add(input.checkOnly ? '文档中没有检出这一元素，无法自动核验，请对照规范核对' : '成品中没有检出这一元素（如原稿未写表注或资料来源、无脚注或正文未使用上标引用），请对照规范核对')
+      continue
+    }
+    if (presence === 'missing-subitem' && (!r || r.status === 'unmeasured')) {
+      add(
+        it.level !== undefined
+          ? `该部分已生成，但成品中未包含第${it.level}级条目，请对照规范核对`
+          : '该部分已生成，但未检出这一细分项，请对照规范核对',
+      )
+      continue
+    }
     if (it.prop === '其他' && (!r || r.status === 'unmeasured' || (typesetKnown && used && !used.has(it.id)))) {
-      add('规范写的是文字要求，排版器没有对应的设置，代码也量不了')
+      add('属于内容或体例要求，代码无法自动核验，请人工核对')
       continue
     }
     if (typesetKnown && used && !used.has(it.id)) { add('排版器用不上这一项（排版器不认它写的位置），成品里没照它排'); continue }
@@ -175,7 +300,15 @@ export function classify(input: HonestInput): Honest {
     if (from === 'template' && rm?.status === 'unverified') { add(`模板上量的数，代码没法在同一页同一行复核（${rm.why ?? '没写行号'}）`); continue }
     // 认不出范文正文时按版面统计量的版心边界（formatting.ts 的 measureFrame）：数是估的，不算按模板核对通过
     if (it.source.kind === 'sample' && String(it.source.measured ?? '').startsWith(FRAME_MEASURED)) { add('范文的正文没认出来，版心边界是按满行统计量的，成品照这个排了，请对照范文核对'); continue }
-    if (!r || r.status === 'unmeasured') { add(`排了，但检查器量不到这一项${r?.why ? `（${r.why.slice(0, 60)}）` : ''}`); continue }
+    if (!r || r.status === 'unmeasured') {
+      if (CONTENT_PROPS.has(it.prop) || /内容性的规则|位置照原稿/.test(r?.why ?? '')) {
+        add('属于内容或体例要求，代码无法自动核验，请人工核对')
+      } else {
+        const detail = r?.why ? `（${r.why.slice(0, 60)}）` : ''
+        add(input.checkOnly ? `检查器暂量不到这一项${detail}，请人工核对` : `已按该样式排版，检查器暂量不到这一项${detail}，请人工核对`)
+      }
+      continue
+    }
     if (r.status === 'fail') { add(`量了，没对上：要 ${String(r.target ?? it.value)}，量到 ${String(r.measured ?? '')}${r.failed ? `（${r.failed} 处）` : ''}`); continue }
     const gated = pageIssueGate(it)
     if (gated) {
@@ -189,16 +322,63 @@ export function classify(input: HonestInput): Honest {
     if (coveredPageIssues.has(pi.message) || review.some((x) => x.why.includes(pi.message) || pi.message.includes(x.why))) continue
     review.push({ part: pi.part, prop: pi.prop, say: `${partName(pi.part)}：${pi.prop}`, why: pi.message, pages: pi.pages.slice(0, 12), from: 'spec' })
   }
+  const pfSource = (input.preflightIssues ?? []).filter((x) => x.owner === 'source')
+  const hasPdfSourceKangxi = pfSource.some((x) => x.check === 'kangxi' && x.where === 'pdf')
+  for (const si of pfSource) {
+    if (si.check === 'kangxi' && si.where === 'word' && hasPdfSourceKangxi) continue
+    if (review.some((x) => x.why === si.what || x.why.includes(si.what) || si.what.includes(x.why))) continue
+    const mapped: { part: string; prop: string; say: string } =
+      /缺少表题/.test(si.what)
+        ? { part: '表题', prop: '编号格式', say: '表名：原稿缺表题编号' }
+        : /著者-出版年/.test(si.what)
+          ? { part: '引用标注', prop: '编号格式', say: '引用标注：正文引文体例核对' }
+          : si.check === 'emoji' || /表情|符号/.test(si.what)
+            ? { part: '正文', prop: '其他', say: '正文：原稿非正式表情或符号' }
+            : /参考文献/.test(si.what)
+              ? { part: '参考文献', prop: '编号格式', say: '参考文献：原稿编号核对' }
+              : /表题/.test(si.what)
+                ? { part: '表题', prop: '编号格式', say: '表名：原稿编号核对' }
+                : /图题/.test(si.what)
+                  ? { part: '图题', prop: '编号格式', say: '图名：原稿编号核对' }
+                  : /标题/.test(si.what)
+                    ? (() => {
+                        const hp = ['一级标题', '二级标题', '三级标题', '四级标题'].find((p) => si.what.includes(p)) ?? '一级标题'
+                        return { part: hp, prop: '编号格式', say: `${partName(hp)}：原稿编号核对` }
+                      })()
+                    : { part: '正文', prop: '其他', say: '正文：原稿文字核对' }
+    const siPages = (si.pages?.length ? si.pages : si.page ? [si.page] : []).slice(0, 12)
+    review.push({ ...mapped, why: si.what, pages: siPages, from: 'spec' })
+  }
+  if (input.engineReview?.length) {
+    const groupedEr = new Map<string, { where: string; what: string; pages: Set<number> }>()
+    for (const er of input.engineReview) {
+      const what = er.what.trim()
+      if (!what) continue
+      const key = `${er.where.trim()}|${what}`
+      let g = groupedEr.get(key)
+      if (!g) {
+        g = { where: er.where, what, pages: new Set() }
+        groupedEr.set(key, g)
+      }
+      if (er.page !== undefined) g.pages.add(er.page)
+    }
+    for (const g of groupedEr.values()) {
+      if (coveredPageIssues.has(g.what) || review.some((x) => x.why === g.what || x.why.includes(g.what) || g.what.includes(x.why))) continue
+      const mapped = mapEngineReviewTarget(g.where)
+      const erPages = [...g.pages].sort((a, b) => a - b).slice(0, 12)
+      review.push({ ...mapped, why: g.what, pages: erPages, from: 'spec' })
+    }
+  }
   for (const d of input.record?.droppedItems ?? []) {
-    review.push({ id: d.id, part: d.part, prop: d.prop, say: `${partName(d.part)}：${d.say}`, why: `规范写了，没拆出来（${d.why.slice(0, 80)}），按通行做法排的`, pages: pagesFor(d.part, undefined, map), from: 'spec', ...(d.clause ? { clause: d.clause } : {}), ...(d.quote ? { quote: d.quote } : {}) })
+    review.push({ id: d.id, part: d.part, prop: d.prop, say: `${partName(d.part)}：${d.say}`, why: `规范写了，没拆出来（${d.why.slice(0, 80)}），按通行做法排的`, pages: pagesFor(d.part, undefined, map, input.pageTable), from: 'spec', ...(d.clause ? { clause: d.clause } : {}), ...(d.quote ? { quote: d.quote } : {}) })
   }
   for (const it of missed) {
     if ((input.notMerged ?? []).some((x) => x.id === it.id)) continue
-    review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '规范或模板写了，拆出来了，但没并进这一版成品（成品按通行做法或范文排的）', pages: pagesFor(it.part, undefined, map), from: fromOf(it), ...(it.source.kind === 'spec' ? { clause: it.source.ref.clause, quote: it.source.ref.quote } : {}) })
+    review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '规范或模板写了，拆出来了，但没并进这一版成品（成品按通行做法或范文排的）', pages: pagesFor(it.part, undefined, map, input.pageTable), from: fromOf(it), ...(it.source.kind === 'spec' ? { clause: it.source.ref.clause, quote: it.source.ref.quote } : {}) })
   }
   for (const x of input.notMerged ?? []) {
     if (profile.items.some((it) => it.id === x.id)) continue
-    review.push({ id: x.id, part: x.part, prop: x.prop, say: `${partName(x.part)}：${x.say}`, why: `规范写了，后交的格式没并进这一版（${x.why.slice(0, 120)}），成品没照它排`, pages: pagesFor(x.part, undefined, map), from: 'spec' })
+    review.push({ id: x.id, part: x.part, prop: x.prop, say: `${partName(x.part)}：${x.say}`, why: `规范写了，后交的格式没并进这一版（${x.why.slice(0, 120)}），成品没照它排`, pages: pagesFor(x.part, undefined, map, input.pageTable), from: 'spec' })
   }
   for (const a of input.record?.rejected?.onlyRejected ?? []) {
     if (unprovided.has(a)) continue
@@ -208,7 +388,7 @@ export function classify(input: HonestInput): Honest {
   for (const a of unprovided) {
     const area = input.record?.areas?.find((x) => x.id === a)
     const parts = new Set(profile.items.filter((it) => areaOfPart(it.part) === a).map((it) => it.part))
-    const pages = [...new Set([...parts].flatMap((p) => pagesFor(p, undefined, map)))].sort((x, y) => x - y).slice(0, 12)
+    const pages = [...new Set([...parts].flatMap((p) => pagesFor(p, undefined, map, input.pageTable)))].sort((x, y) => x - y).slice(0, 12)
     review.push({ part: a, prop: '全部', say: `「${area?.label ?? a}」`, why: `这个部位规范没拆完（${area?.why ?? '没交'}），按${'范文实测和'}通行做法排的，请对照规范看`, pages, from: 'area' })
   }
   const line = `按规范或模板核对通过 ${passIds.length} 项；规范没写、按通行做法排 ${defaultIds.length} 项；需要你复核 ${review.length} 项`

@@ -44,8 +44,9 @@
 import { matchesFont } from '../fonts.ts'
 import { extractLines, type PageLines, type Rule } from '../measure/index.ts'
 import type { FlowEntry } from '../measure/stats.ts'
-import type { PartKind } from '../model.ts'
+import { normText, type PartKind } from '../model.ts'
 import { findItem, itemPt, itemSizePt, type Check, type FormatItem, type PartName, type Profile, type PropName, itemQueryKey, noteItemUse } from '../profile.ts'
+import { isExcludedRunInLead } from '../runhead.ts'
 import { isRefContainerItalicItem } from '../render/ref-italic.ts'
 import { declKeysInText } from '../render/parts/declaration.ts'
 import { numberAlign, type NumberFormat, type PageGroup, type Presence, presentOn, resolveFurniture, sanitizeHeaderRule } from '../render/page/style.ts'
@@ -476,6 +477,103 @@ function auditPages(lab: Labeled, profile: Profile, items: CheckResult[]): PageI
     if (issues.some((x) => x.kind === 'part-order')) break
   }
 
+  // 4b. 正文频繁“段首加粗短词同行接排起段”检测（只推入 pageIssues 提醒，不调 failItem，严禁泄露 PDF 原文文字）
+  {
+    const chapterBodyGroups: LLine[][] = []
+    const byBlock = new Map<string, LLine[]>()
+    for (const p of lab.pages) {
+      for (const l of p.lines) {
+        if (l.furniture || l.section !== 'chapter' || l.part !== '正文') continue
+        const key = l.block ?? `line:${l.page}:${l.baseline}`
+        let arr = byBlock.get(key)
+        if (!arr) {
+          arr = []
+          byBlock.set(key, arr)
+          chapterBodyGroups.push(arr)
+        }
+        arr.push(l)
+      }
+    }
+    if (isFullThesis || chapterBodyGroups.length >= 3) {
+      const bodyFontValue = String(findItem(profile, '正文', '字体')?.value ?? '')
+      const bodyIsHei = /hei|黑/i.test(bodyFontValue)
+      const hitPages: number[] = []
+      for (const ls of chapterBodyGroups) {
+        const first = ls[0]!
+        const totalChars = [...normText(ls.map((x) => x.raw).join(''))].length
+        if (totalChars < 25) continue
+        const runs = first.line.runs.filter((r) => !r.script && (r.space || r.size >= 0.6 * first.line.size))
+        let startIdx = 0
+        while (startIdx < runs.length && (runs[startIdx]!.space || !runs[startIdx]!.text.trim())) startIdx++
+        if (startIdx >= runs.length) continue
+        const isHeadRun = (r: (typeof runs)[number]) => Boolean(r.bold) || (!bodyIsHei && /hei|黑/i.test(r.font))
+        if (!isHeadRun(runs[startIdx]!)) continue
+
+        const headRuns: (typeof runs)[number][] = []
+        const pendingSpace: (typeof runs)[number][] = []
+        let restStartIdx = -1
+        for (let k = startIdx; k < runs.length; k++) {
+          const r = runs[k]!
+          if (r.space || !r.text.trim()) {
+            pendingSpace.push(r)
+            continue
+          }
+          if (isHeadRun(r)) {
+            if (pendingSpace.length) {
+              headRuns.push(...pendingSpace)
+              pendingSpace.length = 0
+            }
+            headRuns.push(r)
+          } else {
+            restStartIdx = k
+            break
+          }
+        }
+        if (restStartIdx < 0 || !headRuns.length) continue
+
+        const rawHead = headRuns.map((r) => r.text).join('').trim()
+        const trailMatch = /([ \t\u00a0\u3000]*[:：.。—–-]+|[ \t\u00a0\u3000]+)$/.exec(rawHead)
+        const headCore = (trailMatch ? rawHead.slice(0, rawHead.length - trailMatch[0].length) : rawHead).trim()
+        const normHead = normText(headCore)
+        const headLen = [...normHead].length
+        if (headLen < 2 || headLen > 18) continue
+        if (!/[A-Za-z\u3400-\u9fff]/.test(headCore) || /[！？；!?;，,]/.test(headCore)) continue
+        if (isExcludedRunInLead(headCore)) continue
+
+        const restRuns = runs.slice(restStartIdx)
+        const hasMainBodyRun = restRuns.some((r) => !r.space && !isHeadRun(r) && normText(r.text).length > 0)
+        if (!hasMainBodyRun) continue
+        const rawRest = restRuns.map((r) => r.text).join('')
+        const restLeadMatch = /^([ \t\u00a0\u3000]*[:：.。—–-]?[ \t\u00a0\u3000]*)/.exec(rawRest)
+        const cleanedRest = (restLeadMatch ? rawRest.slice(restLeadMatch[0].length) : rawRest).trimStart()
+        if ([...normText(cleanedRest)].length < 6) continue
+
+        const gapX = restRuns[0]!.x0 - headRuns[headRuns.length - 1]!.x1
+        const hasSep =
+          Boolean(trailMatch?.[0]) ||
+          pendingSpace.length > 0 ||
+          Boolean(restLeadMatch?.[1]) ||
+          gapX >= 0.25 * first.size
+        if (!hasSep) {
+          if (
+            !normText(cleanedRest).startsWith(normHead) &&
+            /^(?:的|了|着|过|地|得|与|和|及|或|并|是|为|有|在|于|对|向|从|由|把|被|将|使|让|占|达|呈)/.test(cleanedRest)
+          ) {
+            continue
+          }
+        } else if (/^(?:的|了|着|过)[，。、；！？]/.test(cleanedRest)) {
+          continue
+        }
+        hitPages.push(first.page)
+      }
+      if (hitPages.length >= 3) {
+        const pages = [...new Set(hitPages)].sort((a, b) => a - b)
+        const message = `${pageList(pages)}正文有 ${hitPages.length} 处以加粗短词同行接排起段，学位论文通常建议改用带统一编号的次一级标题`
+        issues.push({ kind: 'run-in-heading', part: '四级标题', prop: '编号格式', pages, message })
+      }
+    }
+  }
+
   if (!isFullThesis) return issues
 
   // 5. 页码：有无、排除项、格式（罗马/阿拉伯）、连续性，以及存在性门槛
@@ -680,7 +778,7 @@ const RUN_IN: ReadonlySet<string> = new Set(['正文', '关键词', '中文摘�
 /** 只算中文的开引号、括号（会被挤压的）。 */
 const OPEN_PUNCT_CJK = /^[“‘（《〈【「『［]/
 /** 列表项的记号：这样开头的行是列表项（记号在缩进里、续行悬挂），不当成段落首行量首行缩进。 */
-const LIST_MARK = /^[•●▪◦]/
+const LIST_MARK = /^[•●▪◦·‧]/
 /** 右边界取最靠右的行时，离最右一行多近的算同一簇，pt。 */
 const RIGHT_BAND = 0.5
 
@@ -1106,6 +1204,8 @@ class Measurer {
         const why = skipped ? `不编号的标题（${c.of === '一级标题' ? '摘要、目录、参考文献等' : '小标题'}）${skipped} 处不查编号` : undefined
         return { samples, ...(why ? { why } : samples.length ? {} : { why: none(c.of) }) }
       }
+      case 'order':
+        return this.orderMeasure(c)
     }
   }
 
@@ -1542,6 +1642,183 @@ class Measurer {
     }
     return { samples, ...(samples.length ? {} : { why: `这份 PDF 里没有认出“${part}”` }) }
   }
+
+  /** 图表附属部位与主体/同伴部位的同页上下顺序实测。 */
+  private orderMeasure(c: Extract<Check, { metric: 'order' }>): { samples: Sample[]; why?: string } {
+    const anchorLabel = c.anchor === '表内文字' ? '表' : c.anchor
+    type PageBlock = {
+      kind: 'line' | 'image'
+      part: PartName
+      block?: string
+      topY: number
+      bottomY: number
+      reportY: number
+    }
+
+    const allowedBetween = (of: PartName, anchor: PartName): ReadonlySet<PartName> => {
+      if (of === '图注' && anchor === '图题') return new Set<PartName>(['图注'])
+      if (of === '图题' && anchor === '图') return new Set<PartName>(['图注'])
+      if (of === '图注' && anchor === '图') return new Set<PartName>(['图注', '图题'])
+      if (of === '表题' && anchor === '表内文字') return new Set<PartName>(['表格', '表注'])
+      if (of === '表注' && anchor === '表内文字') return new Set<PartName>(['表格', '表注', '表题'])
+      return new Set<PartName>()
+    }
+    const allowed = allowedBetween(c.of, c.anchor)
+    const maxDist = (c.of === '图注' && c.anchor === '图题' ? 4 : 4.5) * this.g.bodyPitch
+    const oneToOne = (c.of === '表题' && c.anchor === '表内文字') || (c.of === '图题' && c.anchor === '图')
+
+    const samples: Sample[] = []
+    let seenOf = false
+
+    for (const p of this.lab.pages) {
+      const els = this.seq.get(p.page) ?? []
+      const blocks: PageBlock[] = []
+      for (const e of els) {
+        if (e.kind === 'image') {
+          blocks.push({
+            kind: 'image',
+            part: e.im.part,
+            block: e.im.id,
+            topY: e.im.top,
+            bottomY: e.im.bottom,
+            reportY: e.im.top,
+          })
+          continue
+        }
+        const l = e.l
+        const part: PartName = l.part ?? '其他'
+        if (part === c.of) seenOf = true
+        const prev = blocks.at(-1)
+        const mergeTable =
+          prev?.kind === 'line' &&
+          prev.part === '表内文字' &&
+          (part === '表内文字' || part === '表格') &&
+          !(part === '表内文字' && prev.block && l.block && prev.block !== l.block && l.baseline - prev.bottomY > 2.5 * this.g.bodyPitch)
+        const mergeTableUnitIntoNext =
+          prev?.kind === 'line' &&
+          prev.part === '表格' &&
+          part === '表内文字' &&
+          l.baseline - prev.bottomY <= 2.5 * this.g.bodyPitch
+        const mergeSameBlock =
+          prev?.kind === 'line' && prev.part === part && l.block !== undefined && prev.block === l.block
+        if (mergeTable || mergeSameBlock) {
+          prev!.bottomY = Math.max(prev!.bottomY, l.baseline)
+        } else if (mergeTableUnitIntoNext) {
+          prev!.part = '表内文字'
+          if (l.block) prev!.block = l.block
+          prev!.bottomY = Math.max(prev!.bottomY, l.baseline)
+        } else {
+          blocks.push({
+            kind: 'line',
+            part,
+            ...(l.block ? { block: l.block } : {}),
+            topY: l.baseline,
+            bottomY: l.baseline,
+            reportY: l.baseline,
+          })
+        }
+      }
+
+      const ofIndices: number[] = []
+      const anchorIndices: number[] = []
+      blocks.forEach((b, idx) => {
+        if (b.part === c.of) {
+          seenOf = true
+          ofIndices.push(idx)
+        } else if (b.part === c.anchor) {
+          anchorIndices.push(idx)
+        }
+      })
+      if (!ofIndices.length || !anchorIndices.length) continue
+
+      const evalPair = (i: number, j: number): { actual: 'above' | 'below'; cost: number } | undefined => {
+        const item = blocks[i]!
+        const anc = blocks[j]!
+        const lo = Math.min(i, j)
+        const hi = Math.max(i, j)
+        for (let k = lo + 1; k < hi; k++) {
+          if (!allowed.has(blocks[k]!.part)) return undefined
+        }
+        let actual: 'above' | 'below'
+        let rawGap: number
+        if (item.bottomY <= anc.topY + 0.5) {
+          actual = 'above'
+          rawGap = Math.max(0, anc.topY - item.bottomY)
+        } else if (item.topY >= anc.bottomY - 0.5) {
+          actual = 'below'
+          rawGap = Math.max(0, item.topY - anc.bottomY)
+        } else {
+          return undefined
+        }
+        if (rawGap > maxDist) return undefined
+        // 中间若夹了同组紧邻附属项（如图与图题之间的图注），扣除附属项跨度衡量真实组内紧密度
+        let innerSpan = 0
+        if (hi - lo > 1) {
+          const firstInner = blocks[lo + 1]!
+          const lastInner = blocks[hi - 1]!
+          innerSpan = Math.max(0, lastInner.bottomY - firstInner.topY) + 0.5 * this.g.bodyPitch
+        }
+        return { actual, cost: Math.max(0, rawGap - innerSpan) }
+      }
+
+      const recordSample = (item: PageBlock, actual: 'above' | 'below') => {
+        const ok = actual === c.relation
+        samples.push({
+          value: actual === 'above' ? `在${anchorLabel}上方` : `在${anchorLabel}下方`,
+          dev: ok ? 0 : 1,
+          ok,
+          where: { page: p.page, y: item.reportY },
+        })
+      }
+
+      if (oneToOne) {
+        // 保序一对一最大匹配（先最大化配对数，再最小化总距离代价），防止同页连续多图表串组
+        const m = ofIndices.length
+        const n = anchorIndices.length
+        type State = { count: number; cost: number; pairs: [number, number, 'above' | 'below'][] }
+        const better = (a: State, b: State) => a.count > b.count || (a.count === b.count && a.cost < b.cost - 1e-6)
+        const dp: State[][] = Array.from({ length: m + 1 }, () =>
+          Array.from({ length: n + 1 }, () => ({ count: 0, cost: 0, pairs: [] })),
+        )
+        for (let a = 0; a <= m; a++) {
+          for (let b = 0; b <= n; b++) {
+            const cur = dp[a]![b]!
+            if (a < m && better(cur, dp[a + 1]![b]!)) dp[a + 1]![b] = cur
+            if (b < n && better(cur, dp[a]![b + 1]!)) dp[a]![b + 1] = cur
+            if (a < m && b < n) {
+              const e = evalPair(ofIndices[a]!, anchorIndices[b]!)
+              if (e) {
+                const cand: State = {
+                  count: cur.count + 1,
+                  cost: cur.cost + e.cost,
+                  pairs: [...cur.pairs, [ofIndices[a]!, anchorIndices[b]!, e.actual]],
+                }
+                if (better(cand, dp[a + 1]![b + 1]!)) dp[a + 1]![b + 1] = cand
+              }
+            }
+          }
+        }
+        for (const [oi, , actual] of dp[m]![n]!.pairs) {
+          recordSample(blocks[oi]!, actual)
+        }
+      } else {
+        for (const oi of ofIndices) {
+          let best: { actual: 'above' | 'below'; cost: number } | undefined
+          for (const aj of anchorIndices) {
+            const e = evalPair(oi, aj)
+            if (e && (!best || e.cost < best.cost)) best = e
+          }
+          if (best) recordSample(blocks[oi]!, best.actual)
+        }
+      }
+    }
+
+    if (!samples.length) {
+      if (!seenOf && !this.lines(c.of).length) return { samples: [], why: `这份 PDF 里没有认出“${c.of}”` }
+      return { samples: [], why: `没有在同一页找到成对的“${c.of}”和“${anchorLabel}”` }
+    }
+    return { samples }
+  }
 }
 
 /** 同一高度、同样粗细、首尾相接的几段横线并成一条（浏览器给每个格子各画一段下框线）。 */
@@ -1593,6 +1870,10 @@ function targetOf(c: Check): number | string | boolean | undefined {
       return `${c.target.width} × ${c.target.height}`
     case 'text':
       return c.pattern
+    case 'order': {
+      const anchorLabel = c.anchor === '表内文字' ? '表' : c.anchor
+      return `在${anchorLabel}${c.relation === 'above' ? '上方' : '下方'}`
+    }
     case 'none':
       return undefined
     default:

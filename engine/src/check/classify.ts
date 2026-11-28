@@ -533,7 +533,7 @@ export function isNumberedHeading(text: string): boolean {
 function classifyContent(c: Ctx) {
   const { g } = c
   let section: SectionKind = 'front'
-  let inTable: { bottom?: number } | null = null
+  let inTable: { bottom?: number; top?: Rule } | null = null
   /** 上一个有部位的内容行（跨页）。 */
   let prev: LLine | undefined
   /** 参考文献、目录的当前条目。 */
@@ -571,6 +571,9 @@ function classifyContent(c: Ctx) {
     }
     /** fromY 往下的第一条表格线（表的上线）。 */
     const tableTop = (fromY: number) => rules.find((r) => r.top > fromY)
+    /** 紧贴在 baseline 上方的表格顶线（用于表题在表下方或无表题三线表的识别）。 */
+    const ruleJustAbove = (baseline: number, size: number) =>
+      [...rules].reverse().find((r) => r.top > g.headerBelow && r.top < baseline && baseline - r.top < 1.8 * size)
     // 跨页的表：上一页末尾还在表里，这一页从顶上接着认
     if (inTable) inTable = { bottom: tableBottom(0) }
 
@@ -663,6 +666,13 @@ function classifyContent(c: Ctx) {
         }
         case 'chapter':
         case '附录':
+          if (!inTable && !CAPTION.test(l.text) && !NOTE.test(l.text) && !FOOTNOTE.test(l.text)) {
+            const topR = ruleJustAbove(l.baseline, l.size)
+            const botY = topR ? tableBottom(topR.top) : undefined
+            if (topR && botY !== undefined && botY > l.baseline) {
+              inTable = { bottom: botY, top: topR }
+            }
+          }
           classifyChapterLine(c, l, { section, i, content, gapBefore, gapAfter, prev, next }, (v) => (inTable = v), inTable, tableBottom, tableTop)
           break
       }
@@ -1005,11 +1015,15 @@ function applyMap(c: Ctx, map: readonly FlowEntry[], agentMode = false) {
   for (const [l, e] of hit) {
     const isTitle = e.part === '一级标题' || promotedTitle.has(l)
     const own = OWN_PART[l.section]
+    const keepKeywordFromHeuristic =
+      l.part === '关键词' && (e.part === '关键词' || /^[【[]?(?:关键[词字]|key\s*-?words?)/i.test(l.raw.trim()))
     l.part = isTitle
       ? '一级标题'
-      : own && !FURNITURE_PARTS.has(e.part)
-        ? (OWN_PARTS.has(e.part) ? (e.part as PartName) : l.part && OWN_PARTS.has(l.part) ? l.part : own)
-        : (e.part as PartName)
+      : FLOAT_PARTS.has(e.part)
+        ? (e.part as PartName)
+        : own && !FURNITURE_PARTS.has(e.part)
+          ? (OWN_PARTS.has(e.part) ? (e.part as PartName) : keepKeywordFromHeuristic || (l.part && l.part !== '关键词' && OWN_PARTS.has(l.part)) ? l.part! : own)
+          : (e.part as PartName)
     if (e.section && !isTitle) {
       const normSec = normalizeMapSection(e.section)
       if (normSec) l.section = normSec

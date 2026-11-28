@@ -26,10 +26,10 @@ import { extOf, PAPER_EXTS as PAPER_EXTS_OF, SAMPLE_EXTS, SPEC_EXTS } from './in
 import { type BoundInputs, boundFromEnv, combineFormatSpecs, formatFilesProblem } from './inputs.ts'
 import { hydrateStateFromDir } from './index.ts'
 import { alignAgentRequestIfDefaultOfficialBroken } from './model-preflight.ts'
-import { markSearchedCandidateConfirmed, resolveSearchedSpecForPrepare, SEARCH_ASK_ID, searchFormatSpec } from './search-format.ts'
+import { loadSearchedCandidate, markSearchedCandidateConfirmed, resolveSearchedSpecForPrepare, SEARCH_ASK_ID, searchFormatSpec } from './search-format.ts'
 import { type Intake, type IntakeFile, MODE_LABELS, MODE_TOOLS, MODES, type Mode, PROGRESS_SERVICE, type SessionState, STATE_SERVICE, TOOL, type ToolName } from './shared.ts'
 import {
-  buildPaper, builtinProfiles, checkOnly, checkWord, chooseFormat, decide, deliver, ensureSelftest, type Fanout, FILES, honestOf, labelParts, load, openAsks, type PaperInput, prepare, readPaper, recognizePdf, runAuto, selfTest, setCover, type Work, typesetLoop,
+  buildPaper, builtinProfiles, checkOnly, checkWord, chooseFormat, type CompanionFile, decide, deliver, ensureSelftest, type Fanout, FILES, type FormatRecord, honestOf, labelParts, load, openAsks, type PaperInput, prepare, readPaper, recognizePdf, runAuto, selfTest, setCover, setQuickFix, type Work, typesetLoop,
 } from './stages.ts'
 import { type CheckReport, engine, engineRoot, type Profile } from './engine.ts'
 import type { StateStore } from './state.ts'
@@ -104,6 +104,8 @@ const COMMON = [
   '排版的工具结果里另有四样，面板上都单独列着，你只用一两句话点到：review 是要用户看一眼的事（说第几页、哪一栏、怎么了）；cover 是封面上的栏（fromPaper 是从原稿封面上认出来的、请用户在面板上看一眼对不对，empty 是还空着的，不拦着交，用户可以在面板上填好点“按新的封面重排”，也可以直接在对话里告诉你）；notTypeset 是原稿里没有照排的块（封面、声明按学校模板重新生成的说一句就行，lostFromPdf 大于0的要说清成品PDF里少了这几块）；notRead 大于0时一定要告诉用户“原稿里有几处没读进来，成品里没有”，请他在面板上看是哪几处。这几样只照数量和原因说，不复述论文的文字，不问用户封面上填的是什么值。',
   '拆格式时不向用户要磅值、基线位置、页眉线粗细这类数值，也不要用户补交范文或解释规范：范文能量的由代码直接写入，规范没写的由代码按通行做法补齐，拆格式的结果只核对排版必需项齐不齐。missingForTypeset 不为空说明排不出来，如实告诉用户缺哪几项，不要硬往下排。',
   '拆格式的结果里有 unsure 时，要用户定的照 asks 一次列出来；unsureNotes 是拿不准但只有一种取法的，用一句话告诉用户现在按哪种处理。',
+  `若准备段或循环返回的 asks 含 spec-supplement（规范引用了未上传的外部封面或声明附件），不要自行中断当前流程，如实告知用户；若用户选择让排版员联网补齐，再调用 ${TOOL.search}（传 supplement: true），等用户确认后再重跑准备、排版循环和交付。`,
+  `若 asks 中包含引文体例转换（struct-citations）或混合编号统一（struct-numbering），或者用户要求补录英文题目/英文摘要、精简中文关键词、一键清理正文非正式表情符号，通过 ${TOOL.decide}（choices 或 quickFix）落地并重排；用户未确认前绝不擅自改写引文或编号。`,
 ]
 
 /** 内置档案的 id 和名字（引擎的 BUILTIN_PROFILES）。 */
@@ -211,8 +213,16 @@ export function sessionFileAttachments(events: readonly { type: string; data?: u
   return out
 }
 
-/** 定下来的格式来源：内置档案，或规范、范文（宿主路径和给人看的原名）。 */
-export interface FormatChoice { profile?: string; spec?: string; sample?: string; specName?: string; sampleName?: string; sameAllowed?: boolean }
+/** 定下来的格式来源：内置档案，或规范、范文与多份配套原件（宿主路径和给人看的原名）。 */
+export interface FormatChoice {
+  profile?: string
+  spec?: string
+  sample?: string
+  specName?: string
+  sampleName?: string
+  sameAllowed?: boolean
+  companionFiles?: CompanionFile[]
+}
 
 /** 会话里的一个附件（带宿主路径）。 */
 export interface Upload { name: string; path: string; id: string; msg: number }
@@ -600,12 +610,71 @@ export function apply(ctx: Context, config: Config): void {
     args: { profile?: string; spec?: string; sample?: string },
     bound?: BoundInputs,
   ): Promise<FormatChoice> {
+    const mergeCompanions = (...lists: (readonly CompanionFile[] | undefined)[]): CompanionFile[] => {
+      const out: CompanionFile[] = []
+      for (const list of lists) {
+        for (const item of list ?? []) {
+          if (!out.some((x) => x.path === item.path)) out.push(item)
+        }
+      }
+      return out
+    }
+
+    const applySupplementIfAny = async (
+      primarySpec: { path: string; name: string } | undefined,
+      fallbackChoice: FormatChoice,
+    ): Promise<FormatChoice> => {
+      if (!primarySpec) return fallbackChoice
+      const cand = await loadSearchedCandidate(w.dir)
+      if (!cand?.supplement) return fallbackChoice
+      const sup = await resolveSearchedSpecForPrepare(await engine(), w.dir, w.state.get(), { baseSpec: primarySpec })
+      if (sup.status === 'pending' && sup.candidate) {
+        throw new Error(`搜到的配套模板与附件「${sup.candidate.title}」还在等用户确认：请先把来源链接和配套文件清单发给用户，等用户明确确认（点右侧面板“确认用这份规范排”或在对话回复确认后调 ${TOOL.decide}）再调用 ${TOOL.prepare}`)
+      }
+      if (sup.status === 'confirmed' && sup.spec) {
+        const mergedCompanions = mergeCompanions(fallbackChoice.companionFiles, sup.companionFiles)
+        return {
+          spec: sup.spec,
+          ...(sup.specName ? { specName: sup.specName } : {}),
+          ...(fallbackChoice.sample
+            ? { sample: fallbackChoice.sample, ...(fallbackChoice.sampleName ? { sampleName: fallbackChoice.sampleName } : {}) }
+            : sup.sample
+              ? { sample: sup.sample, ...(sup.sampleName ? { sampleName: sup.sampleName } : {}) }
+              : {}),
+          ...(mergedCompanions.length ? { companionFiles: mergedCompanions } : {}),
+          sameAllowed: true,
+        }
+      }
+      return fallbackChoice
+    }
+
     if (bound && (bound.spec || bound.sample)) {
-      return {
+      const baseBoundChoice: FormatChoice = {
         ...(bound.spec ? { spec: bound.spec.path, specName: bound.spec.name } : {}),
         ...(bound.sample ? { sample: bound.sample.path, sampleName: bound.sample.name } : {}),
         sameAllowed: !!(bound.spec && bound.sample),
       }
+      // 死守 run-headless.mjs 的 bindOk 不变量：没有经用户确认的 supplement 搜索结果时，100% 原样返回 bound
+      const cand = await loadSearchedCandidate(w.dir)
+      if (!cand?.supplement || !bound.spec) return baseBoundChoice
+      const sup = await resolveSearchedSpecForPrepare(await engine(), w.dir, w.state.get(), { baseSpec: bound.spec })
+      if (sup.status === 'confirmed' && sup.spec) {
+        return {
+          spec: sup.spec,
+          ...(sup.specName ? { specName: sup.specName } : {}),
+          ...(bound.sample
+            ? { sample: bound.sample.path, sampleName: bound.sample.name }
+            : sup.sample
+              ? { sample: sup.sample, ...(sup.sampleName ? { sampleName: sup.sampleName } : {}) }
+              : {}),
+          ...(sup.companionFiles?.length ? { companionFiles: sup.companionFiles } : {}),
+          sameAllowed: true,
+        }
+      }
+      if (sup.status === 'pending' && sup.candidate) {
+        throw new Error(`搜到的配套模板与附件「${sup.candidate.title}」还在等用户确认：请先把来源链接和配套文件清单发给用户，等用户明确确认后再调用 ${TOOL.prepare}`)
+      }
+      return baseBoundChoice
     }
     if (bound?.profile) return { profile: bound.profile }
     const ups = uploadsOf(exec)
@@ -617,14 +686,21 @@ export function apply(ctx: Context, config: Config): void {
       const m = later(args.sample, SAMPLE_EXTS)
 
       let specPart: { spec?: string; specName?: string } = {}
+      let companionFiles: CompanionFile[] | undefined
       if (s) {
         specPart = { spec: s.path, specName: s.name }
       } else if (files.spec && files.template) {
+        const specOrigName = intake.spec?.name ?? basename(files.spec)
+        const tplOrigName = intake.template?.name ?? basename(files.template)
         const combined = await combineFormatSpecs(await engine(), join(w.dir, 'combined-spec.txt'), [
-          { path: files.spec, name: intake.spec?.name ?? basename(files.spec), label: '学校格式规范' },
-          { path: files.template, name: intake.template?.name ?? basename(files.template), label: '学校格式模板' },
+          { path: files.spec, name: specOrigName, label: '学校格式规范' },
+          { path: files.template, name: tplOrigName, label: '学校格式模板' },
         ])
         specPart = { spec: combined.path, specName: combined.name }
+        companionFiles = [
+          { path: files.spec, name: specOrigName },
+          { path: files.template, name: tplOrigName },
+        ]
       } else if (files.spec) {
         specPart = { spec: files.spec, specName: intake.spec?.name ?? basename(files.spec) }
       } else if (files.template) {
@@ -643,19 +719,46 @@ export function apply(ctx: Context, config: Config): void {
       const sameAllowed =
         (!s && !m && !!intake.spec && intake.spec.attachmentId === intake.sample?.attachmentId) ||
         (!m && !files.sample && !!templateCanBeSample)
-      return { ...specPart, ...samplePart, sameAllowed }
+      const baseIntakeChoice: FormatChoice = {
+        ...specPart,
+        ...samplePart,
+        ...(companionFiles?.length ? { companionFiles } : {}),
+        sameAllowed,
+      }
+      const primarySpec = specPart.spec
+        ? { path: specPart.spec, name: specPart.specName ?? basename(specPart.spec) }
+        : undefined
+      return applySupplementIfAny(primarySpec, baseIntakeChoice)
     }
-      if ( args.spec || args.sample) return formatInputs(exec, cwd, args.spec, args.sample)
+    if (args.spec || args.sample) {
+      const direct = await formatInputs(exec, cwd, args.spec, args.sample)
+      const primarySpec = direct.spec
+        ? { path: direct.spec, name: direct.specName ?? basename(direct.spec) }
+        : undefined
+      return applySupplementIfAny(primarySpec, direct)
+    }
     if (args.profile) return { profile: args.profile }
     const profile = intake?.profile || config.profile
     if (profile) return { profile }
-    const searched = await resolveSearchedSpecForPrepare(await engine(), w.dir, w.state.get())
+
+    const prevRec = await load<FormatRecord>(w, FILES.format)
+    const prevBaseSpec =
+      prevRec?.specFile && (await stat(prevRec.specFile).catch(() => undefined))?.isFile()
+        ? { path: prevRec.specFile, name: prevRec.spec ?? basename(prevRec.specFile) }
+        : undefined
+    const searched = await resolveSearchedSpecForPrepare(
+      await engine(),
+      w.dir,
+      w.state.get(),
+      prevBaseSpec ? { baseSpec: prevBaseSpec } : undefined,
+    )
     if (searched.status === 'confirmed' && searched.spec) {
       return {
         spec: searched.spec,
         ...(searched.specName ? { specName: searched.specName } : {}),
         ...(searched.sample ? { sample: searched.sample } : {}),
         ...(searched.sampleName ? { sampleName: searched.sampleName } : {}),
+        ...(searched.companionFiles?.length ? { companionFiles: searched.companionFiles } : {}),
         ...(searched.sameAllowed ? { sameAllowed: true } : {}),
       }
     }
@@ -673,7 +776,7 @@ export function apply(ctx: Context, config: Config): void {
     return findInput(exec, cwd, exts, file, intake)
   }
 
-  async function checkedFormat(input: PaperInput, fmt: FormatChoice): Promise<{ profile?: string; spec?: string; sample?: string; specName?: string; sampleName?: string }> {
+  async function checkedFormat(input: PaperInput, fmt: FormatChoice): Promise<{ profile?: string; spec?: string; sample?: string; specName?: string; sampleName?: string; companionFiles?: CompanionFile[] }> {
     const problem = await formatFilesProblem(input.path, fmt, { sameAllowed: fmt.sameAllowed === true })
     if (problem) throw new Error(problem)
     const { sameAllowed: _s, ...rest } = fmt
@@ -686,20 +789,37 @@ export function apply(ctx: Context, config: Config): void {
   const tools: Record<ToolName, () => ToolDefinition> = {
     [TOOL.search]: () => defineTool({
       name: TOOL.search,
-      description: '联网检索学校学位论文或期刊投稿的官方格式规范，整理出规范名称、来源链接（URL）和核心格式要求，并在右侧面板生成确认卡片交给用户确认。注意：搜完必须停下让用户确认，用户确认前严禁调用 nlfm_prepare 或 nlfm_loop。',
+      description: '联网检索学校学位论文或期刊投稿的官方格式规范及配套附件，整理出规范名称、来源链接（URL）和核心格式要求，并在右侧面板生成确认卡片交给用户确认。注意：搜完必须停下让用户确认，用户确认前严禁调用 nlfm_prepare 或 nlfm_loop。',
       parameters: {
-        query: { type: 'string', description: '要搜索的目标高校学位论文或学术期刊名称；不传时默认用交件区填写的搜索词' },
+        query: { type: 'string', description: '要搜索的目标高校学位论文或学术期刊名称；不传时默认用交件区填写的搜索词或已上传规范提取的学校名' },
         refresh: { type: 'boolean', description: '用户觉得搜到的版本不对、要求重新搜索时传 true 跳过本地缓存' },
+        supplement: { type: 'boolean', description: '已上传部分规范文件、仅需联网补齐规范引用的外部封面/声明/Word模板附件时传 true' },
       },
       output: jsonOutput,
       async execute(args, exec) {
         const { w } = await workOf(exec)
-        const query = (args.query ?? w.state.get().intake?.searchQuery ?? '').trim()
-        return withActiveStage(w, TOOL.search, `正在搜索「${query || '目标学校'}」官方格式规范`, async () => {
+        const fmtRec = await load<FormatRecord>(w, FILES.format)
+        const dangling = fmtRec?.danglingRefs
+        const missingHints: string[] = []
+        if (dangling) {
+          if (dangling.danglingCover) {
+            missingHints.push(dangling.coverHint ? `封面格式Word模板（${dangling.coverHint}）` : '封面格式Word模板')
+          }
+          for (const decl of dangling.danglingDeclarations) {
+            missingHints.push(`《${decl}》完整正文或Word附件`)
+          }
+          if (dangling.missingMargins) {
+            missingHints.push('学位论文Word模板（含页面设置与页边距）')
+          }
+        }
+        const query = (args.query ?? w.state.get().intake?.searchQuery ?? dangling?.suggestedQuery ?? '').trim()
+        return withActiveStage(w, TOOL.search, args.supplement ? `正在联网搜齐「${query || '目标学校'}」配套模板与附件` : `正在搜索「${query || '目标学校'}」官方格式规范`, async () => {
           const res = await guarded(w, '搜索格式规范', () =>
             searchFormatSpec(w, {
               query,
               ...(args.refresh ? { refresh: true } : {}),
+              ...(args.supplement ? { supplement: true } : {}),
+              ...(args.supplement && missingHints.length ? { missingHints } : {}),
               searchCacheDir,
               runWithWebTools: async (fn) => {
                 allowWebChildCount += 1
@@ -931,9 +1051,21 @@ export function apply(ctx: Context, config: Config): void {
             },
           },
         },
+        quickFix: {
+          type: 'object',
+          additionalProperties: false,
+          description: '补录缺失的提交项或一键清理非正式表情符号（仅按用户明确提供或确认的值填写）',
+          properties: {
+            titleEn: { type: 'string' },
+            abstractEn: { type: 'string' },
+            keywordsEn: { type: 'string' },
+            keywordsZh: { type: 'string' },
+            stripEmoji: { type: 'boolean' },
+          },
+        },
         rebuildNow: {
           type: 'boolean',
-          description: '面板上改过格式或封面后立即按新设置重排（排版循环已完成时使用）',
+          description: '面板上改过格式、封面或补录项后立即按新设置重排（排版循环已完成时使用）',
         },
       },
       output: jsonOutput,
@@ -948,6 +1080,7 @@ export function apply(ctx: Context, config: Config): void {
             await markSearchedCandidateConfirmed(w.dir, searchDecision.option === 'confirm')
           }
           const cover = args.cover?.length ? await setCover(w, e, args.cover) : undefined
+          const qf = args.quickFix && Object.keys(args.quickFix).length ? await setQuickFix(w, args.quickFix) : undefined
           let editedItems: { id: string; part: string; prop: string; say: string }[] | undefined
           if (args.edits?.length) {
             if (w.mode === 'check') throw new Error('“只帮我查”只做检查，不修改格式和文件')
@@ -963,7 +1096,7 @@ export function apply(ctx: Context, config: Config): void {
           }
           const buildRec = await load<Record<string, unknown> & { pausedAfterFirst?: string; finalRound?: number; typesetRound?: number }>(w, FILES.build)
           const hasDoc = (await stat(join(w.dir, FILES.doc)).catch(() => undefined))?.isFile() === true
-          const anyChange = r.rebuild || !!cover?.set.length || !!editedItems?.length || args.rebuildNow === true
+          const anyChange = r.rebuild || !!cover?.set.length || !!qf?.keys.length || !!editedItems?.length || args.rebuildNow === true
           // 若排版循环已完成（没有停在第一遍 pausedAfterFirst，且已有认好的结构），直接按新格式/封面重排更新成品，免得交付前再重跑整轮子 agent
           if (anyChange && hasDoc && buildRec && !buildRec.pausedAfterFirst) {
             const built = await guarded(w, '按新设置重排', () => buildPaper(w, { loop: true }))

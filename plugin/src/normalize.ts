@@ -36,6 +36,225 @@ const BODY_HEADING_SLOT: Readonly<Record<string, number>> = { chapter: 1, 'chapt
 const TABLE_CELL_PROPS: ReadonlySet<string> = new Set(['字体', '西文字体', '字号', '行距'])
 const TABLE_CELL_SLOTS = /^(?:body|text|main|content|contents|normal|default|general|all|cell|cells|td|table-text)$/i
 
+const LOCAL_SIZE_PT: Readonly<Record<string, number>> = {
+  初号: 42, 小初: 36, 一号: 26, 小一: 24, 二号: 22, 小二: 18,
+  三号: 16, 小三: 15, 四号: 14, 小四: 12, 五号: 10.5, 小五: 9, 六号: 7.5, 小六: 6.5,
+}
+const SIZE_DIGIT_ZH: Readonly<Record<string, string>> = { '1': '一', '2': '二', '3': '三', '4': '四', '5': '五', '6': '六' }
+
+function parseZhSizePt(raw: string): number | undefined {
+  let s = raw.replace(/\s+/g, '').replace(/字$/, '')
+  s = s.replace(/[1-6]/g, (d) => SIZE_DIGIT_ZH[d] ?? d)
+  if (s === '初号' || s === '小初') return LOCAL_SIZE_PT[s]
+  if (s === '小初号') return LOCAL_SIZE_PT.小初
+  const m = /^(小?)([一二三四五六])号?$/.exec(s)
+  if (!m) return undefined
+  const key = `${m[1]}${m[2]}${m[1] ? '' : '号'}`
+  return LOCAL_SIZE_PT[key]
+}
+
+function resolveItemSizePt(e: Pick<Engine, 'itemSizePt'> | undefined, it: FormatItem): number | undefined {
+  if ((it as FormatItem & { sizeOf?: string }).sizeOf) return undefined
+  if (e) return e.itemSizePt(it)
+  if (typeof it.value === 'number' && it.unit === '磅') return it.value
+  if (typeof it.value === 'string') {
+    const byName = parseZhSizePt(it.value)
+    if (byName !== undefined) return byName
+    const num = /^(\d+(?:\.\d+)?)\s*(?:pt|磅)?$/i.exec(it.value.trim())
+    if (num && (it.unit === '磅' || /pt|磅/i.test(it.value))) return Number(num[1])
+  }
+  return undefined
+}
+
+export type RefHeadingKind = 'colon-label' | 'section-title'
+
+/**
+ * 识别“参考文献”部位上实际描述章节标题或“参考文献：”前置标识行的格式项：
+ * - `'colon-label'`：要求写带冒号或方括号的“参考文献：”独立标识行（排版器按章节标题排且不改原文加冒号，应转入复核）；
+ * - `'section-title'`：描述“参考文献”章节标题本身（若漏写 slot='title' 需补上，防止误落到文献条目上造成假通过）。
+ */
+export function refHeadingOrLabelKind(
+  it: Pick<FormatItem, 'id' | 'part' | 'prop' | 'slot' | 'value'> & { say?: string; source?: FormatItem['source'] },
+): RefHeadingKind | undefined {
+  if (it.part !== '参考文献' || it.prop === '起始规则') return undefined
+  const say = String(it.say ?? '')
+  const valStr = typeof it.value === 'string' ? it.value : ''
+  const quote = it.source?.kind === 'spec' ? (it.source.ref?.quote ?? '') : ''
+  if (it.prop === '斜体' || /期刊名|书名|专著|文章题名|论文题[目名]|析出文献|container|journal|book/i.test(`${it.id} ${it.slot ?? ''} ${say}`)) {
+    return undefined
+  }
+  const slotIsHeading = !!it.slot && /^(?:title|heading|head|label|header|caption|mark)$/i.test(it.slot)
+  const idLower = it.id.toLowerCase()
+  const idIsHeading =
+    /(?:^|[._-])(?:list-?)?(?:title|heading|head|header|label)(?:$|[._-])/.test(idLower) &&
+    !/(?:book|journal|article|paper|periodical|container)[._-]?(?:title|name)/.test(idLower)
+  const sayIsHeading = /(?:标题|标识|字样|[“"「『［【]\s*参考文献\s*[：:］】”"」』]|[“"「『]?\s*参考文献\s*[”"」』]?\s*(?:两|四|4)\s*个?字)/.test(say)
+  const quoteHasHeading = /(?:写|排|打印|列)?\s*[“"「『［【]\s*参考文献\s*[：:]?\s*[”"」』］】](?:\s*(?:作为|为)?标识|\s*(?:两|四|4)?\s*个?字)?|参考文献(?:部分的?)?标题|作为标识/.test(quote)
+  const quoteHasEntry = /(?:条目|序号|编号|著录|悬挂缩进|文后文献|各条文献|\[\s*1\s*\]|［\s*1\s*］|期刊|作者|出版)/.test(quote)
+  if (!slotIsHeading && !idIsHeading && !sayIsHeading && !(quoteHasHeading && !quoteHasEntry)) return undefined
+  const combined = `${say} ${valStr} ${quote}`
+  if (/[“"「『]?\s*参考文献\s*[：:]|[［【]\s*参考文献\s*[］】]|作为标识|标识行/.test(combined)) {
+    return 'colon-label'
+  }
+  return 'section-title'
+}
+
+/**
+ * 核对多级目录或各级标题的“字号”项与规范原话（quote）中对应层级的字号是否错位：
+ * 仅当引文中至少识别出2个不同层级各自明确的字号、且目标层级的所有引文字号与所填字号相差均超过0.3pt时返回错误说明。
+ */
+export function levelSizeMismatchInQuote(
+  e: Pick<Engine, 'itemSizePt'> | undefined,
+  item: FormatItem,
+  quote?: string,
+): string | undefined {
+  if (item.source?.kind !== 'spec' || item.prop !== '字号' || item.slot) return undefined
+  let targetLevel: number | undefined
+  if ((item.part === '目录' || item.part === '英文目录') && (item.level === 1 || item.level === 2 || item.level === 3 || item.level === 4)) {
+    targetLevel = item.level
+  } else if (item.part === '一级标题') targetLevel = 1
+  else if (item.part === '二级标题') targetLevel = 2
+  else if (item.part === '三级标题') targetLevel = 3
+  else if (item.part === '四级标题') targetLevel = 4
+  if (!targetLevel) return undefined
+
+  const actualPt = resolveItemSizePt(e, item)
+  if (actualPt === undefined) return undefined
+  const rawQuote = (quote ?? item.source.ref?.quote ?? '').trim()
+  if (!rawQuote) return undefined
+
+  const extractByLevel = (src: string): Map<number, { pt: number; raw: string }[]> => {
+    const q = src.normalize('NFKC')
+    const hasExplicitLevels = /(?:[一二三四1-4]级(?:标题|目录|条目)?|第[一二三四]级|(?:各|每)?[章节条](?:的)?标题|目标题|子目标题)/.test(q)
+    const hasJie = /第[一二三四五六七八九十百\dXx]+节|(?:各|每)?节(?:的)?标题/.test(q)
+    const hasZhang = /第[一二三四五六七八九十百\dXx]+章|chapter\s*(?:\d+|[ivx]+)|(?:各|每)?章(?:的)?标题/i.test(q)
+    const cnCommaLevel = hasJie || hasExplicitLevels ? 3 : hasZhang ? 2 : 1
+    const cnParenLevel = hasJie || hasExplicitLevels ? 4 : hasZhang ? 3 : 2
+
+    type Marker = { start: number; end: number; level: number; explicit: boolean }
+    const candidates: Marker[] = []
+    const addMatches = (re: RegExp, levelOf: (m: RegExpExecArray) => number | undefined, explicit: boolean) => {
+      for (const m of q.matchAll(re)) {
+        const start = m.index ?? 0
+        const end = start + m[0].length
+        const lv = levelOf(m)
+        if (lv !== undefined) candidates.push({ start, end, level: lv, explicit })
+      }
+    }
+    addMatches(/(?:第?[一1]级(?:标题|目录|条目)?|(?:各|每)?章(?:的)?标题|章名)(?!学科|指标|市场)/g, () => 1, true)
+    addMatches(/(?:第?[二2]级(?:标题|目录|条目)?|(?:各|每)?节(?:的)?标题|节名)(?!学科|指标|市场)/g, () => 2, true)
+    addMatches(/(?:第?[三3]级(?:标题|目录|条目)?|条标题|目标题|小节标题)(?!学科|指标|市场)/g, () => 3, true)
+    addMatches(/(?:第?[四4]级(?:标题|目录|条目)?|子目标题|款标题)(?!学科|指标|市场)/g, () => 4, true)
+
+    addMatches(/第[一二三四五六七八九十百\dXx]+章|\bchapter\s*(?:\d+|[ivx]+)\b/gi, () => 1, false)
+    addMatches(/第[一二三四五六七八九十百\dXx]+节|\bsection\s*\d+(?:\.\d+)?\b/gi, () => 2, false)
+    addMatches(/(?<![.\dA-Za-z])(?:1\d|[1-9])(?:\.\d+){3}(?![.\d])/g, () => 4, false)
+    addMatches(/(?<![.\dA-Za-z])(?:1\d|[1-9])(?:\.\d+){2}(?![.\d])/g, () => 3, false)
+    addMatches(/(?<![.\dA-Za-z])[1-9]\.[1-9](?![.\d]|倍|行|厘米|毫米|英寸|寸|字|字符|号|cm|mm|pt|px|磅|%)/gi, (m) => {
+      const before = q.slice(Math.max(0, (m.index ?? 0) - 8), m.index ?? 0)
+      return /(?:行距|固定值|最小值|段前|段后|缩进|边距|线宽|粗细)\s*[：:=]?\s*$/.test(before) ? undefined : 2
+    }, false)
+    addMatches(/(?<![第(（])[一二三]、/g, () => cnCommaLevel, false)
+    addMatches(/[(（][一二三][)）]/g, () => cnParenLevel, false)
+    if (!hasZhang && !hasJie && !hasExplicitLevels) {
+      addMatches(/(?<![.\d])[1-3][.、](?!\d|倍|行|厘米|毫米|cm|mm|pt|磅)/gi, () => 3, false)
+      addMatches(/[(（][1-3][)）]/g, () => 4, false)
+    }
+
+    candidates.sort((a, b) => a.start - b.start || (a.explicit === b.explicit ? (b.end - b.start) - (a.end - a.start) : a.explicit ? -1 : 1))
+    const deduped: Marker[] = []
+    for (const c of candidates) {
+      const prev = deduped.at(-1)
+      if (prev && c.start < prev.end) continue
+      deduped.push(c)
+    }
+
+    const sizesIn = (seg: string): { pt: number; raw: string }[] => {
+      const found: { idx: number; pt: number; raw: string }[] = []
+      const zhRe = /初号|小初号?|(?<![\d.月])(?:小?[一二三四五六1-6]号|小[一二三四五六1-6](?![号级节章条点倍行厘米毫\d]))/g
+      for (const m of seg.matchAll(zhRe)) {
+        const pt = parseZhSizePt(m[0])
+        if (pt !== undefined) found.push({ idx: m.index ?? 0, pt, raw: m[0] })
+      }
+      const ptRe = /(?<![\d.])(\d{1,2}(?:\.\d+)?)\s*(?:pt(?![a-zA-Z])|磅)/gi
+      for (const m of seg.matchAll(ptRe)) {
+        const idx = m.index ?? 0
+        const clauseStart = Math.max(
+          seg.lastIndexOf('，', idx),
+          seg.lastIndexOf(',', idx),
+          seg.lastIndexOf('；', idx),
+          seg.lastIndexOf(';', idx),
+          seg.lastIndexOf('。', idx),
+          seg.lastIndexOf('：', idx),
+          seg.lastIndexOf(':', idx),
+          seg.lastIndexOf('(', idx),
+          seg.lastIndexOf('（', idx),
+        )
+        const prefix = seg.slice(clauseStart + 1, idx)
+        const spacingMatch = [...prefix.matchAll(/行距|固定值|最小值|段前|段后|间距|缩进|边距|页眉|页脚|线宽|粗细|距离|空/g)].at(-1)
+        const fontMatch = [...prefix.matchAll(/字号|字体/g)].at(-1)
+        if (spacingMatch && (!fontMatch || (fontMatch.index ?? 0) < (spacingMatch.index ?? 0))) continue
+        const pt = Number(m[1])
+        if (pt >= 5 && pt <= 72) found.push({ idx, pt, raw: m[0].trim() })
+      }
+      return found.sort((a, b) => a.idx - b.idx).map(({ pt, raw }) => ({ pt, raw }))
+    }
+
+    // 显式层级名后面紧跟括号或引号内的示例标记（如“一级标题（如‘一、’）小三号”），吸收该示例标记以免抢走字号
+    const markers: Marker[] = []
+    for (const cur of deduped) {
+      const prev = markers.at(-1)
+      if (prev && prev.explicit && !cur.explicit) {
+        const between = q.slice(prev.end, cur.start)
+        if (!/[；;。]/.test(between) && sizesIn(between).length === 0) {
+          prev.end = cur.end
+          continue
+        }
+      }
+      markers.push({ ...cur })
+    }
+
+    const segSizes: { pt: number; raw: string }[][] = markers.map((m, idx) =>
+      sizesIn(q.slice(m.end, markers[idx + 1]?.start ?? q.length)),
+    )
+    // 并列主语共享字号（如“一级标题、二级标题采用四号黑体”）
+    for (let i = markers.length - 2; i >= 0; i -= 1) {
+      if (segSizes[i]!.length === 0) {
+        const between = q.slice(markers[i]!.end, markers[i + 1]!.start).trim()
+        if (/^[、/／和与及或~\-—–至到\s]*$/.test(between) && segSizes[i + 1]!.length > 0) {
+          segSizes[i] = [...segSizes[i + 1]!]
+        }
+      }
+    }
+
+    const byLevel = new Map<number, { pt: number; raw: string }[]>()
+    markers.forEach((m, idx) => {
+      const list = segSizes[idx]!
+      if (!list.length) return
+      byLevel.set(m.level, [...(byLevel.get(m.level) ?? []), ...list])
+    })
+    return byLevel
+  }
+
+  let scoped = rawQuote
+  const enIdx = rawQuote.search(/(?:英文|外文)目\s*[录次]|english\s+(?:table\s+of\s+)?contents/i)
+  if (enIdx > 0) {
+    if (item.part === '目录') scoped = rawQuote.slice(0, enIdx)
+    else if (item.part === '英文目录') scoped = rawQuote.slice(enIdx)
+  }
+  let byLevel = extractByLevel(scoped)
+  if (byLevel.size < 2 && scoped !== rawQuote) byLevel = extractByLevel(rawQuote)
+  if (byLevel.size < 2) return undefined
+
+  const expected = byLevel.get(targetLevel)
+  if (!expected || !expected.length) return undefined
+  if (expected.some((x) => Math.abs(x.pt - actualPt) <= 0.3)) return undefined
+
+  const expDesc = [...new Map(expected.map((x) => [x.pt, `${x.raw}（${x.pt}磅）`])).values()].join('或')
+  const levelLabel = item.part === '目录' || item.part === '英文目录' ? `${item.part}第${targetLevel}级` : item.part
+  return `引文中${levelLabel}字号为${expDesc}，与所填“${String(item.value)}”（${actualPt}磅）不符，请按对应级别重填`
+}
+
 /**
  * 小名和级别的归一（第 8 项）：返回挪过去以后的部位、属性、级别、小名和说明；不用挪返回 undefined。
  * 调用方要确认挪过去的位置没有别的子 agent 项。
@@ -61,6 +280,13 @@ export function canonicalPlace(it: Pick<FormatItem, 'part' | 'prop' | 'level' | 
   // 页边距、纸张这类整页的设置：小名写“正文部分、主体、全文”的就是这一项本身（冒烟真跑一所的左边距交成 slot=main，排版器用的是通行做法的 25 毫米）
   if (slot && (it.part === '页边距' || it.part === '纸张') && (CONTENT_SLOT.test(slot) || PAGE_ALL_SLOT.test(slot))) return { part: it.part, prop: it.prop, why: `小名 ${it.slot} 说的就是全文的${it.prop}，排版器只查不带小名的那一条` }
   if (slot && (it.part === '页码' || it.part === '页眉') && it.prop === '起始规则') return { part: it.part, prop: '起始规则', why: `${it.part}的起始规则排版器只查不带小名的那一条（去掉小名 ${it.slot}）` }
+  // 参考文献章节标题未写 slot=title（或写成了 heading/label 等小名）：补上 slot=title，避免落到文献条目属性上造成假通过
+  if (it.part === '参考文献' && it.prop !== '其他' && it.slot !== 'title') {
+    const refKind = refHeadingOrLabelKind(it as Pick<FormatItem, 'id' | 'part' | 'prop' | 'slot' | 'value'> & { say?: string; source?: FormatItem['source'] })
+    if (refKind === 'section-title') {
+      return { part: '参考文献', prop: it.prop, slot: 'title', why: '规范这一项说的是参考文献标题而非文献条目，补上 slot=title' }
+    }
+  }
   if (!slot || !LOOK_PROPS.has(it.prop)) return undefined
   if (/级标题$/.test(it.part) && HEADING_SELF_SLOT.test(slot)) return { part: it.part, prop: it.prop, ...(it.level !== undefined ? { level: it.level } : {}), why: `小名 ${it.slot} 说的就是${it.part}本身，排版器只查不带小名的那一条` }
   if (LATIN_SLOT.test(slot) && it.prop === '字体') return { part: it.part, prop: '西文字体', ...(it.level !== undefined ? { level: it.level } : {}), why: `小名 ${it.slot} 说的是英文、数字那一处的字体，就是西文字体` }
@@ -159,6 +385,12 @@ export function normalizeWording(e: Engine, it: FormatItem): string[] {
     delete it.pair
     delete it.check
   }
+  // 规范要求在参考文献前独立写带冒号或方括号的“参考文献：”作为标识行：排版器按章节标题排且不自动加冒号，不能落到文献条目混成假通过，也不把一级标题单独拉歪
+  if (it.part === '参考文献' && it.prop !== '其他' && refHeadingOrLabelKind(it) === 'colon-label') {
+    it.slot = 'title'
+    toOther('规范要求以“参考文献：”等特定标识行排版，排版器按章节标题排且不改原文文字')
+    return notes
+  }
   // 规范明确允许加粗或不加粗（如“可选择加粗或不加粗”“加粗或不加粗均可”“可加粗，也可不加粗”）：两种做法都合规，不死判其中一种为不符
   if (
     (it.prop === '加粗' || it.prop === '斜体') &&
@@ -184,6 +416,41 @@ export function normalizeWording(e: Engine, it: FormatItem): string[] {
       return notes
     }
   }
+  // 图表附属部位（表题、表注、图题、图注）的相对位置归一（含子 agent 将纯位置说法填在“其他”上的场景）
+  if (
+    (it.prop === '位置' || (it.prop === '其他' && typeof v === 'string' && !/标明|示明|注明|编号|单位|字号|字体|宋体|黑体|楷体|仿宋|行距|三线/.test(v))) &&
+    (it.part === '表题' || it.part === '表注' || it.part === '图题' || it.part === '图注') &&
+    typeof v === 'string'
+  ) {
+    const parsed = e.parseRelativePlacement(it.part as never, v, say)
+    if (parsed) {
+      const wasOther = it.prop === '其他'
+      it.prop = '位置'
+      it.unit = '无'
+      delete it.pair
+      delete it.check
+      const stdValue =
+        it.part === '表题'
+          ? parsed.relation === 'below' ? '表下方' : '表上方'
+          : it.part === '表注'
+            ? parsed.relation === 'above' ? '表上方' : '表下方'
+            : it.part === '图题'
+              ? parsed.relation === 'above' ? '图上方' : '图下方'
+              : parsed.ambiguousBelowFigure
+                ? '图名之下'
+                : parsed.relation === 'above'
+                  ? '图名之上'
+                  : '图名之下'
+      if (it.part === '图注' && parsed.ambiguousBelowFigure) {
+        ;(it as FormatItem & { ambiguousFigureNotePos?: boolean }).ambiguousFigureNotePos = true
+        notes.push(`图注/${wasOther ? '其他→位置' : '位置'}：“${v}”未写明与图名的上下先后，按通行出版规范归一为图名之下`)
+      } else if (wasOther || v !== stdValue) {
+        notes.push(`${it.part}/${wasOther ? '其他→位置' : '位置'}：“${v}”归一成 ${stdValue}`)
+      }
+      it.value = stdValue
+      return notes
+    }
+  }
   // 纸张：写成“A4（210mm×297mm）”或只写尺寸的，取纸型名
   if (it.prop === '纸张大小' && typeof v === 'string' && !e.PAPER[v]) {
     const names = Object.keys(e.PAPER)
@@ -205,7 +472,7 @@ export function normalizeWording(e: Engine, it: FormatItem): string[] {
   // 对齐的说法
   if (it.prop === '对齐' && typeof v === 'string' && !(e.ALIGNS as readonly string[]).includes(v)) {
     const hit = ALIGN_WORDS.find(([rx]) => rx.test(v))
-    if (hit) { notes.push(`${it.part}/对齐：“${v}”就是 ${String(hit[1])}`); it.value = hit[1] }
+    if (hit) { notes.push(`${it.part}/对齐：“${v}”就是 ${String(hit[1])}`); it.value = hit[1]; delete it.check }
     else toOther(`对齐写的是“${v}”，不是居中、居左、居右、两端对齐之一`)
   }
   // 页脚上的页码起始规则挪到页码上
@@ -213,6 +480,15 @@ export function normalizeWording(e: Engine, it: FormatItem): string[] {
     notes.push('页脚/起始规则：页脚里的起始规则说的是页码范围，挪到页码/起始规则上')
     it.part = '页码'
     delete it.slot
+  }
+  // 起始规则：“各置一页内 / 同一页内”说的是篇幅限制或与上文同页，不是另起页；关键词紧接摘要排，不单独另起一页
+  if (
+    it.prop === '起始规则' &&
+    !['页眉', '页码', '页脚', '脚注', '全文'].includes(it.part) &&
+    ((/一页(?:之)?内|同(?:一)?页/.test(`${String(v)} ${say}`) && !/另起|奇数页|右页|单页码/.test(`${String(v)} ${say}`)) ||
+      (it.part === '关键词' && !/(?:^|[，。；\s])(?:中文|英文)?(?:关键词|keywords?)\s*(?:另起|换页)/i.test(`${String(v)} ${say}`)))
+  ) {
+    toOther(`起始规则写的是“${say || String(v)}”，说的是置于同一页或篇幅在一页以内，不是单独另起一页`)
   }
   // 起始规则：写成中文的；说的不是从哪一页起的
   if (it.prop === '起始规则' && !['页眉', '页码', '页脚', '脚注', '全文'].includes(it.part) && v !== 'page' && v !== 'odd-page') {

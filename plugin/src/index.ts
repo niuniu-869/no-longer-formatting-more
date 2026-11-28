@@ -24,6 +24,7 @@ import z from '@deepseek-ai/schemastery'
 import { lstat, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import { applyCoverValues, mergeCoverFile } from './cover.ts'
+import { applyQuickFixToState, mergeQuickFixFile, parseQuickFixBody } from './quickfix.ts'
 import { contentDisposition, resolveSessionDownload } from './download.ts'
 import { type CheckReport, engine, engineUrl, type Profile, schoolProfiles } from './engine.ts'
 import type { Honest } from './honest.ts'
@@ -691,6 +692,34 @@ export function apply(ctx: Context, config: Config): void {
         return json({ ok: true, state: next })
       },
     }), 'nlfm: cover route')
+    c.effect(() => conn.fetch.register({
+      path: `${API_PREFIX}/quick-fix`, methods: ['POST'], requestBody: 'buffered',
+      fetch: async (req) => {
+        const session = sessionOf(req)
+        const state = store.get(session)
+        const dir = await discoverSessionDir(ctx, store, session)
+        if (!state || !dir) return json({ ok: false, error: '当前会话还没排过版，暂时无法保存补录内容' }, 404)
+        if (state.mode === 'check') return json({ ok: false, error: '“只帮我查”只做检查，不修改论文内容' }, 409)
+        const parsed = parseQuickFixBody(await req.json().catch(() => ({})))
+        if ('error' in parsed) return json({ ok: false, error: parsed.error }, 400)
+        await mergeQuickFixFile(dir, parsed.ok)
+        let nextCover = state.cover
+        if (parsed.ok.titleEn?.trim()) {
+          await mergeCoverFile(dir, { titleEn: parsed.ok.titleEn.trim() })
+          nextCover = applyCoverValues(state.cover, { titleEn: parsed.ok.titleEn.trim() })
+        }
+        const nextQuickFix = applyQuickFixToState(state.quickFix, parsed.ok)
+        const next = store.apply(session, {
+          op: 'set',
+          fields: {
+            ...(nextCover ? { cover: nextCover } : {}),
+            ...(nextQuickFix ? { quickFix: nextQuickFix } : {}),
+            error: null,
+          },
+        })
+        return json({ ok: true, state: next, labels: parsed.labels })
+      },
+    }), 'nlfm: quick-fix route')
     c.effect(() => conn.fetch.register({
       path: `${API_PREFIX}/format-item`, methods: ['POST'], requestBody: 'buffered',
       fetch: async (req) => {

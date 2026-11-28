@@ -253,9 +253,63 @@ const cm = (twips: number) => r2(Math.abs(twips) / 566.929)
 /** 对齐的写法归一：没写是左对齐（Word 默认），start、end 是左、右。 */
 const jcOf = (jc: string | undefined) => (jc === undefined || jc === 'start' ? 'left' : jc === 'end' ? 'right' : jc)
 const ALIGN_WORD: Record<string, { value: string; say: string }> = {
-  both: { value: 'justify', say: '两端对齐' }, distribute: { value: 'justify', say: '分散对齐' },
+  both: { value: 'justify', say: '两端对齐' }, justify: { value: 'justify', say: '两端对齐' }, distribute: { value: 'justify', say: '分散对齐' },
   left: { value: 'left', say: '左对齐' }, start: { value: 'left', say: '左对齐' },
   center: { value: 'center', say: '居中' }, right: { value: 'right', say: '右对齐' }, end: { value: 'right', say: '右对齐' },
+}
+
+const isZipBuffer = (buf: Buffer): boolean =>
+  buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04
+
+interface RawDocxFormatSection {
+  index?: number
+  startParagraph?: number
+  endParagraph?: number
+  page?: { widthPt?: number; heightPt?: number }
+  margins?: {
+    topPt?: number
+    bottomPt?: number
+    leftPt?: number
+    rightPt?: number
+    gutterPt?: number
+    headerPt?: number
+    footerPt?: number
+  }
+  differentOddEven?: boolean
+  headers?: {
+    default?: { text?: string }
+    even?: { text?: string }
+  }
+}
+
+interface RawDocxFormatParagraph {
+  index?: number
+  text?: string
+  section?: number
+  sectionIndex?: number
+  sectionBreak?: boolean
+  hasSectionBreak?: boolean
+  inTable?: boolean
+  inTextbox?: boolean
+  inBox?: boolean
+  outlineLevel?: number
+  style?: { id?: string; name?: string; displayName?: string }
+  direct?: {
+    font?: { cjk?: string; latin?: string }
+    sizePt?: number
+    bold?: boolean
+    align?: string
+    indent?: { firstChars?: number; firstPt?: number; hangingChars?: number; hangingPt?: number }
+    spacing?: { beforePt?: number; afterPt?: number; beforeLines?: number; afterLines?: number; line?: number; lineRule?: string; multiple?: number; fixedPt?: number }
+  }
+  resolved?: {
+    font?: { value?: { cjk?: string; latin?: string } }
+    sizePt?: { value?: number }
+    bold?: { value?: boolean }
+    align?: { value?: string }
+    indent?: { value?: { firstChars?: number; firstPt?: number; hangingChars?: number; hangingPt?: number } }
+    spacing?: { value?: { beforePt?: number; afterPt?: number; beforeLines?: number; afterLines?: number; line?: number; lineRule?: string; multiple?: number; fixedPt?: number } }
+  }
 }
 
 function flat(name: string, o: { id: string; part: string; prop: string; say: string; value: string; valueType: Flat['valueType']; unit: string; measured: string }): Flat {
@@ -266,13 +320,350 @@ function flat(name: string, o: { id: string; part: string; prop: string; say: st
 }
 
 /**
- * 读 Word 模板的节设置、正文和一二三级标题的最终格式、正文节的页眉文字，出成格式项。
- * e 用来认纸型（e.PAPER）。读不到、认不准的不出项，写进 notes。
+ * 从已抽取好的段落数组（来自 OOXML 或异构 `.doc` 的 `e.docxFormat`）执行统一的
+ * “认正文章节 + 排除规定条文/写作指南/格式说明文字”防误判护栏，并提取正文与一二三级标题格式项。
  */
-export function readWordTemplate(e: Engine, file: string, name: string): TemplateRead {
+function extractBodyAndHeadingsFromParas(
+  paras: readonly Para[],
+  name: string,
+  notes: string[],
+  items: Flat[],
+  summary: string[],
+): { region: Para[]; bodySection: number | undefined; headingLevel: (p: Para) => number | undefined } {
+  const isToc = (p: Para) => TOC_STYLE.test(p.styleName) || p.text.includes('\t')
+  const short = (p: Para) => p.text.trim().length > 0 && p.text.trim().length <= 40
+  const headingLevel = (p: Para): number | undefined => {
+    if (p.inTable || p.inBox || isToc(p) || !short(p)) return undefined
+    const t = p.text.trim()
+    if (LEVEL3.test(t)) return 3
+    if (LEVEL2.test(t)) return 2
+    if (CHAPTER.test(t)) return 1
+    if (LEVEL1_NUM.test(t) && (p.p.outline === 1 || p.styleLevel === 1)) return 1
+    return undefined
+  }
+  const articles = paras.filter((p) => ARTICLE.test(p.text.trim())).length
+  const chapters = paras.filter((p) => headingLevel(p) === 1)
+  let region: Para[] = []
+  if (articles >= 3) notes.push(`这份 Word 有 ${articles} 段“第×条”，是规定的条文，不是论文模板：它自己的排版不拿来当论文格式，正文、标题、节设置都不出项`)
+  else if (!chapters.length) notes.push('Word 模板里没认出正文章节（没有“第×章”或大纲 1 级的“1 ……”这样的章标题）：正文、标题、节设置都不出项')
+  else {
+    const first = paras.indexOf(chapters[0]!)
+    const lastCh = paras.indexOf(chapters[chapters.length - 1]!)
+    let end = paras.length
+    for (let i = lastCh + 1; i < paras.length; i += 1) {
+      const p = paras[i]!
+      if ((p.p.outline === 1 || p.styleLevel === 1) && short(p) && !isToc(p) && headingLevel(p) !== 1) { end = i; break }
+    }
+    region = paras.slice(first, end)
+    // 写作指南、格式规定本身也常排成“第一章 ……”“1.1 ……”的样子（标题讲的是要求，正文满是“应”“须”）：不当模板
+    const heads = region.filter((p) => headingLevel(p) !== undefined)
+    const ruleHeads = heads.filter((p) => RULE_HEADING.test(p.text))
+    const prose = region.filter((p) => !p.inTable && !p.inBox && !isToc(p) && headingLevel(p) === undefined && p.text.replace(/\s/g, '').length >= 15)
+    const ruleProse = prose.filter((p) => RULE_BODY.test(p.text))
+    if (heads.length && ruleHeads.length / heads.length >= 0.25) {
+      notes.push(`这份 Word 的章节标题有 ${ruleHeads.length}/${heads.length} 个在讲要求（如“${ruleHeads[0]!.text.trim().slice(0, 20)}”），是写作指南或格式规定，不是论文模板：它自己的排版不拿来当论文格式，正文、标题、节设置都不出项`)
+      region = []
+    } else if (prose.length >= 3 && ruleProse.length / prose.length >= 0.3) {
+      notes.push(`这份 Word 正文章节里 ${ruleProse.length}/${prose.length} 段在讲规定（带“应”“须”“要求”这类词，如“${ruleProse[0]!.text.trim().slice(0, 20)}”），是写作指南或格式规定，不是论文模板：正文、标题、节设置都不出项`)
+      region = []
+    }
+  }
+
+  const where = (ps: readonly Para[]) => `¶${ps.slice(0, 3).map((p) => p.index).join('、¶')}${ps.length > 3 ? ` 等 ${ps.length} 段` : ''}`
+
+  // ---- 正文
+  const bodyCands = region.filter((p) => !p.inTable && !p.inBox && !isToc(p) && headingLevel(p) === undefined && p.text.replace(/\s/g, '').length >= 15 && !/^(图|表)\s*[\d一二三四五六七八九十]/.test(p.text.trim()))
+  const talk = bodyCands.filter((p) => FORMAT_TALK.test(p.text))
+  const bodyParas = bodyCands.filter((p) => !FORMAT_TALK.test(p.text))
+  let bodySection: number | undefined
+  if (region.length) {
+    const normJc = (jc: string | undefined) => (jc === 'justify' ? 'both' : jcOf(jc))
+    const sig = (p: Para) => { const l = lookOf(p); return JSON.stringify([l.cjk, l.pt, p.p.line, p.p.lineRule, p.p.firstLine, p.p.firstLineChars, normJc(p.p.jc)]) }
+    const groups = new Map<string, Para[]>()
+    for (const p of bodyParas) groups.set(sig(p), [...(groups.get(sig(p)) ?? []), p])
+    const best = [...groups.values()].sort((a, b) => b.length - a.length)[0] ?? []
+    if (bodyCands.length && talk.length / bodyCands.length > 0.3) notes.push(`模板正文章节里 ${bodyCands.length} 段像正文的段落有 ${talk.length} 段在讲格式（说明文字），正文不出项`)
+    else if (best.length < 3 || best.length * 2 < bodyParas.length) notes.push(`模板正文章节里像正文的段落 ${bodyParas.length} 段，最常见的一种格式只有 ${best.length} 段，认不准，正文不出项`)
+    else {
+      const l = lookOf(best[0]!)
+      const pp = best[0]!.p
+      const src = `Word 模板正文段落（${where(best)}）的最终格式`
+      const said: string[] = []
+      if (l.cjk) { items.push(flat(name, { id: 'body.font', part: '正文', prop: '字体', say: l.cjk, value: l.cjk, valueType: 'string', unit: '无', measured: `${src}：中文字体 ${l.cjk}` })); said.push(l.cjk) }
+      const latinUsed = best.some((p) => lookOf(p).hasLatin)
+      if (l.latin && latinUsed) { items.push(flat(name, { id: 'body.latin', part: '正文', prop: '西文字体', say: l.latin, value: l.latin, valueType: 'string', unit: '无', measured: `${src}：西文字体 ${l.latin}` })); said.push(`西文 ${l.latin}`) }
+      if (l.pt !== undefined) {
+        const n = sizeName(l.pt)
+        items.push(flat(name, { id: 'body.size', part: '正文', prop: '字号', say: n ?? `${l.pt} 磅`, value: n ?? String(l.pt), valueType: n ? 'string' : 'number', unit: n ? '字号名' : '磅', measured: `${src}：字号 ${l.pt} 磅` }))
+        said.push(n ?? `${l.pt} 磅`)
+      }
+      if (pp.line !== undefined) {
+        const ls = lineSay(pp.line, pp.lineRule)
+        items.push(flat(name, { id: 'body.pitch', part: '正文', prop: '行距', say: ls.say, value: String(ls.value), valueType: 'number', unit: ls.unit, measured: `${src}：w:spacing line=${pp.line} lineRule=${pp.lineRule ?? 'auto'}` }))
+        said.push(ls.say)
+      }
+      const ind = indentSay(pp)
+      if (ind) { items.push(flat(name, { id: 'body.indent', part: '正文', prop: '首行缩进', say: ind.say, value: String(ind.value), valueType: 'number', unit: ind.unit, measured: `${src}：${ind.raw}` })); said.push(ind.say) }
+      if (pp.jc && ALIGN_WORD[pp.jc]) { const a = ALIGN_WORD[pp.jc]!; items.push(flat(name, { id: 'body.align', part: '正文', prop: '对齐', say: a.say, value: a.value, valueType: 'string', unit: '无', measured: `${src}：w:jc ${pp.jc}` })); said.push(a.say) }
+      summary.push(`正文（${where(best)}）：${said.join('，')}`)
+      const secs = new Map<number, number>()
+      for (const p of best) secs.set(p.section, (secs.get(p.section) ?? 0) + 1)
+      bodySection = [...secs.entries()].sort((a, b) => b[1] - a[1])[0]![0]
+    }
+  }
+
+  // ---- 一二三级标题
+  const PART = ['', '一级标题', '二级标题', '三级标题'] as const
+  for (const lv of [1, 2, 3] as const) {
+    const hs = region.filter((p) => headingLevel(p) === lv)
+    if (!hs.length) { if (region.length) notes.push(`模板正文章节里没有${PART[lv]}的段落（像“${['', '第一章 ……', '1.1 ……', '1.1.1 ……'][lv]}”），${PART[lv]}不出项`); continue }
+    // 标题只有一行：两端对齐、没写对齐（Word 默认左对齐）排出来都是左对齐
+    const sig = (p: Para) => { const l = lookOf(p); const j = jcOf(p.p.jc); return JSON.stringify([l.cjk, l.pt, l.bold, j === 'both' || j === 'justify' ? 'left' : j]) }
+    const groups = new Map<string, Para[]>()
+    for (const p of hs) groups.set(sig(p), [...(groups.get(sig(p)) ?? []), p])
+    const sorted = [...groups.values()].sort((a, b) => b.length - a.length)
+    const best = sorted[0]!
+    if (sorted[1] && sorted[1].length === best.length) { notes.push(`模板里${PART[lv]}有两种格式一样多（${where(best)} 和 ${where(sorted[1])}），${PART[lv]}不出项`); continue }
+    const l = lookOf(best[0]!)
+    const pp = best[0]!.p
+    const src = `Word 模板${PART[lv]}（${where(best)}，“${best[0]!.text.trim().slice(0, 16)}”）的最终格式`
+    const said: string[] = []
+    const id = `h${lv}`
+    if (l.cjk) { items.push(flat(name, { id: `${id}.font`, part: PART[lv], prop: '字体', say: l.cjk, value: l.cjk, valueType: 'string', unit: '无', measured: `${src}：中文字体 ${l.cjk}` })); said.push(l.cjk) }
+    if (l.latin && best.some((p) => lookOf(p).hasLatin)) items.push(flat(name, { id: `${id}.latin`, part: PART[lv], prop: '西文字体', say: l.latin, value: l.latin, valueType: 'string', unit: '无', measured: `${src}：西文字体 ${l.latin}` }))
+    if (l.pt !== undefined) {
+      const n = sizeName(l.pt)
+      items.push(flat(name, { id: `${id}.size`, part: PART[lv], prop: '字号', say: n ?? `${l.pt} 磅`, value: n ?? String(l.pt), valueType: n ? 'string' : 'number', unit: n ? '字号名' : '磅', measured: `${src}：字号 ${l.pt} 磅` }))
+      said.push(n ?? `${l.pt} 磅`)
+    }
+    items.push(flat(name, { id: `${id}.bold`, part: PART[lv], prop: '加粗', say: l.bold ? '加粗' : '不加粗', value: String(l.bold), valueType: 'boolean', unit: '无', measured: `${src}：${l.bold ? '加粗' : '没有加粗'}` }))
+    said.push(l.bold ? '加粗' : '不加粗')
+    const jc = pp.jc ?? 'left'
+    const a = jc === 'both' || jc === 'justify' ? { value: 'left', say: '两端对齐（标题一行，即左对齐）' } : ALIGN_WORD[jc]
+    if (a) { items.push(flat(name, { id: `${id}.align`, part: PART[lv], prop: '对齐', say: a.say, value: a.value, valueType: 'string', unit: '无', measured: `${src}：w:jc ${pp.jc ?? '（没写，Word 默认左对齐）'}` })); said.push(a.say) }
+    for (const side of ['before', 'after'] as const) {
+      const lines = pp[`${side}Lines`]
+      const tw = pp[side]
+      const prop = side === 'before' ? '段前' : '段后'
+      if (lines !== undefined && lines !== 0) {
+        items.push(flat(name, { id: `${id}.${side}`, part: PART[lv], prop, say: `${prop} ${r2(lines / 100)} 行`, value: String(r2(lines / 100)), valueType: 'number', unit: '行', measured: `${src}：w:spacing ${side}Lines=${lines}` }))
+        said.push(`${prop} ${r2(lines / 100)} 行`)
+      } else if (tw !== undefined) {
+        items.push(flat(name, { id: `${id}.${side}`, part: PART[lv], prop, say: `${prop} ${r2(tw / 20)} 磅`, value: String(r2(tw / 20)), valueType: 'number', unit: '磅', measured: `${src}：w:spacing ${side}=${tw}` }))
+        said.push(`${prop} ${r2(tw / 20)} 磅`)
+      }
+    }
+    if (sorted.length > 1) notes.push(`模板里${PART[lv]}有 ${sorted.length} 种格式，取最多的那种（${best.length}/${hs.length} 段）`)
+    summary.push(`${PART[lv]}（${where(best)}）：${said.join('，')}`)
+    if (bodySection === undefined) bodySection = best[0]!.section
+  }
+
+  return { region, bodySection, headingLevel }
+}
+
+/**
+ * 无 LibreOffice 时针对非 ZIP `.doc` 模板走 `e.docxFormat(file)` 安全回退提取（P22）。
+ * 严格复用与 OOXML 路径完全一致的正文章节识别与防规定条文误判护栏。
+ */
+function readWordTemplateFromDocxFormat(e: Engine, file: string, name: string): TemplateRead {
   const notes: string[] = []
   const items: Flat[] = []
-  const zip = readZip(fs.readFileSync(file))
+  const summary: string[] = []
+  const fmt = e.docxFormat(file) as unknown as {
+    sections?: RawDocxFormatSection[]
+    paragraphs?: RawDocxFormatParagraph[]
+  }
+  const rawParas = Array.isArray(fmt?.paragraphs) ? fmt.paragraphs : []
+  const rawSections = Array.isArray(fmt?.sections) ? fmt.sections : []
+
+  let hasExplicitSection = false
+  let runningSec = 1
+  const paras: Para[] = rawParas.map((fp, idx) => {
+    const pIdx = typeof fp.index === 'number' ? fp.index : idx + 1
+    let sec = runningSec
+    if (typeof fp.section === 'number' && fp.section >= 1) {
+      sec = fp.section
+      hasExplicitSection = true
+    } else if (typeof fp.sectionIndex === 'number' && fp.sectionIndex >= 1) {
+      sec = fp.sectionIndex
+      hasExplicitSection = true
+    } else {
+      const spanHit = rawSections.findIndex(
+        (s) => typeof s.startParagraph === 'number' && typeof s.endParagraph === 'number' && pIdx >= s.startParagraph && pIdx <= s.endParagraph,
+      )
+      if (spanHit >= 0) {
+        sec = rawSections[spanHit]!.index ?? spanHit + 1
+        hasExplicitSection = true
+      }
+    }
+    if (fp.sectionBreak || fp.hasSectionBreak) {
+      hasExplicitSection = true
+      runningSec = sec + 1
+    }
+
+    const styleLabel = (fp.style?.displayName || fp.style?.name || fp.style?.id || '').trim()
+    const lvMatch =
+      /^(?:heading|标题)\s*([1-9])$/i.exec(styleLabel) ??
+      /^(?:heading|标题)\s*([1-9])$/i.exec((fp.style?.name ?? '').trim()) ??
+      /^(?:heading|标题)\s*([1-9])$/i.exec((fp.style?.id ?? '').trim())
+
+    const sp = fp.resolved?.spacing?.value ?? fp.direct?.spacing
+    const ind = fp.resolved?.indent?.value ?? fp.direct?.indent
+    const alignVal = fp.resolved?.align?.value ?? fp.direct?.align
+    const pp: ParaProps = {}
+    if (alignVal) pp.jc = alignVal
+    if (sp) {
+      if (sp.line !== undefined) {
+        pp.line = sp.line
+        pp.lineRule = sp.lineRule ?? 'auto'
+      } else if (sp.fixedPt !== undefined) {
+        pp.line = Math.round(sp.fixedPt * 20)
+        pp.lineRule = sp.lineRule === 'atLeast' ? 'atLeast' : 'exact'
+      } else if (sp.multiple !== undefined) {
+        pp.line = Math.round(sp.multiple * 240)
+        pp.lineRule = 'auto'
+      }
+      if (sp.beforeLines !== undefined && sp.beforeLines !== 0) {
+        pp.beforeLines = sp.beforeLines <= 20 ? Math.round(sp.beforeLines * 100) : Math.round(sp.beforeLines)
+      } else if (sp.beforePt !== undefined) {
+        pp.before = Math.round(sp.beforePt * 20)
+      }
+      if (sp.afterLines !== undefined && sp.afterLines !== 0) {
+        pp.afterLines = sp.afterLines <= 20 ? Math.round(sp.afterLines * 100) : Math.round(sp.afterLines)
+      } else if (sp.afterPt !== undefined) {
+        pp.after = Math.round(sp.afterPt * 20)
+      }
+    }
+    if (ind) {
+      if (ind.firstChars !== undefined && ind.firstChars !== 0) {
+        pp.firstLineChars = Math.round(ind.firstChars * 100)
+      } else if (ind.firstPt !== undefined) {
+        pp.firstLine = Math.round(ind.firstPt * 20)
+      }
+      if (ind.hangingChars !== undefined && ind.hangingChars !== 0) {
+        pp.hangingChars = Math.round(ind.hangingChars * 100)
+      } else if (ind.hangingPt !== undefined) {
+        pp.hanging = Math.round(ind.hangingPt * 20)
+      }
+    }
+    if (typeof fp.outlineLevel === 'number' && fp.outlineLevel >= 1) {
+      pp.outline = fp.outlineLevel
+    }
+
+    const text = String(fp.text ?? '')
+    const cjk = fp.resolved?.font?.value?.cjk ?? fp.direct?.font?.cjk
+    const latin = fp.resolved?.font?.value?.latin ?? fp.direct?.font?.latin
+    const pt = fp.resolved?.sizePt?.value ?? fp.direct?.sizePt
+    const bold = Boolean(fp.resolved?.bold?.value ?? fp.direct?.bold ?? false)
+    const runs = text.trim() || text.includes('\t')
+      ? [{ text, ...(cjk ? { cjk } : {}), ...(latin ? { latin } : {}), ...(pt !== undefined ? { pt } : {}), bold }]
+      : []
+
+    return {
+      index: pIdx,
+      text,
+      section: sec,
+      inTable: Boolean(fp.inTable),
+      inBox: Boolean(fp.inTextbox || fp.inBox),
+      styleName: styleLabel,
+      ...(lvMatch ? { styleLevel: Number(lvMatch[1]) } : {}),
+      p: pp,
+      runs,
+    }
+  })
+
+  const { region, bodySection, headingLevel } = extractBodyAndHeadingsFromParas(paras, name, notes, items, summary)
+
+  if (bodySection !== undefined && rawSections.length > 0) {
+    let secIdx = hasExplicitSection
+      ? Math.min(rawSections.length - 1, Math.max(0, bodySection - 1))
+      : rawSections.length - 1
+    if (!rawSections[secIdx]?.margins && !rawSections[secIdx]?.page) {
+      const fallbackIdx = [...rawSections.keys()].reverse().find((i) => rawSections[i]?.margins || rawSections[i]?.page)
+      if (fallbackIdx !== undefined) secIdx = fallbackIdx
+    }
+    const sec = rawSections[secIdx]!
+    const dispSecNo = sec.index ?? secIdx + 1
+    const secName = `Word 模板第 ${dispSecNo} 节（正文所在的那一节）`
+
+    const wPt = sec.page?.widthPt
+    const hPt = sec.page?.heightPt
+    if (typeof wPt === 'number' && typeof hPt === 'number' && wPt > 0 && hPt > 0) {
+      const [wp, hp] = [Math.min(wPt, hPt), Math.max(wPt, hPt)]
+      const paper = Object.entries(e.PAPER).find(([, p]) => Math.abs(p.width - wp) < 2 && Math.abs(p.height - hp) < 2)?.[0]
+      if (paper) items.push(flat(name, { id: 'page.paper', part: '纸张', prop: '纸张大小', say: paper, value: paper, valueType: 'string', unit: '无', measured: `${secName} page ${r2(wp)}×${r2(hp)} pt` }))
+      else notes.push(`${secName}纸张 ${r2(wp)}×${r2(hp)} 磅，不是认得的纸型，不出项`)
+    }
+
+    const ptToCm = (pt: number) => r2(Math.abs(pt) / 28.3464567)
+    const said: string[] = []
+    for (const [field, idKey, prop] of [
+      ['topPt', 'top', '上边距'],
+      ['bottomPt', 'bottom', '下边距'],
+      ['leftPt', 'left', '左边距'],
+      ['rightPt', 'right', '右边距'],
+      ['gutterPt', 'gutter', '装订线'],
+      ['headerPt', 'header', '页眉距'],
+      ['footerPt', 'footer', '页脚距'],
+    ] as const) {
+      const v = sec.margins?.[field]
+      if (typeof v !== 'number' || !Number.isFinite(v) || (idKey === 'gutter' && v === 0)) continue
+      const cVal = ptToCm(v)
+      items.push(flat(name, { id: `page.${idKey}`, part: '页边距', prop, say: `${prop} ${cVal} 厘米`, value: String(cVal), valueType: 'number', unit: '厘米', measured: `${secName} margins.${field}=${r2(v)} pt` }))
+      said.push(`${prop} ${cVal}`)
+    }
+    if (said.length) summary.unshift(`页面（${secName}）：${said.join('，')} 厘米`)
+
+    const oddRaw = sec.headers?.default?.text?.replace(/\s+/g, ' ').trim() ?? ''
+    const evenRaw = sec.differentOddEven ? (sec.headers?.even?.text?.replace(/\s+/g, ' ').trim() ?? '') : ''
+    if (oddRaw && !/^\d+$/.test(oddRaw)) {
+      const h1Texts = new Set(paras.filter((p) => headingLevel(p) === 1).map((p) => p.text.replace(/\s+/g, '')))
+      const isChapter = (t: string) => CHAPTER.test(t) || LEVEL1_NUM.test(t) || h1Texts.has(t.replace(/\s+/g, ''))
+      const pieceOf = (t: string) => (!t ? 'none' : isChapter(t) ? 'part' : `text:${t}`)
+      const oddPiece = pieceOf(oddRaw)
+      const evenPiece = evenRaw && !/^\d+$/.test(evenRaw) ? pieceOf(evenRaw) : undefined
+      const v = evenPiece && evenPiece !== oddPiece ? `odd:${oddPiece},even:${evenPiece}` : oddPiece
+      const sayOf = (t: string, pc: string) => (pc === 'part' ? `为章标题（模板里写的“${t}”）` : t ? `“${t}”` : '空')
+      const say = evenPiece && evenPiece !== oddPiece
+        ? `奇数页页眉${sayOf(oddRaw, oddPiece)}，偶数页页眉${sayOf(evenRaw, evenPiece)}`
+        : `页眉${sayOf(oddRaw, oddPiece)}`
+      items.push(flat(name, { id: 'header.content', part: '页眉', prop: '内容', say, value: v, valueType: 'string', unit: '无', measured: `${secName}页眉：纯文字“${oddRaw}”` }))
+      summary.push(`页眉：${say}`)
+    }
+  } else if (region.length) {
+    notes.push('没认出正文所在的节，节设置不出项')
+  }
+
+  const summaryText = summary.length
+    ? [`规范是 Word 模板，代码读了它的节设置和样式（下面这些已经由代码写成格式项，source 是 sample，你不用重交；规范文字和这些不一样时以规范文字为准）：`, ...summary.map((s) => `- ${s}`)].join('\n')
+    : ''
+  return { items, notes, summary: summaryText }
+}
+
+/**
+ * 读 Word 模板的节设置、正文和一二三级标题的最终格式、正文节的页眉文字，出成格式项。
+ * 若输入为非 ZIP 异构 `.doc`，先试 `e.ensureDocAsDocx?.(file)`，不可用时回退走 `e.docxFormat(file)` 并复用全套防误判护栏。
+ */
+export function readWordTemplate(e: Engine, file: string, name: string): TemplateRead {
+  let rawBuf = fs.readFileSync(file)
+  if (!isZipBuffer(rawBuf)) {
+    const ensureFn = (e as Partial<Engine> & { ensureDocAsDocx?: (f: string) => string | undefined }).ensureDocAsDocx
+    const converted = typeof ensureFn === 'function' ? ensureFn(file) : undefined
+    if (converted && fs.existsSync(converted)) {
+      const convBuf = fs.readFileSync(converted)
+      if (isZipBuffer(convBuf)) {
+        rawBuf = convBuf
+      } else {
+        return readWordTemplateFromDocxFormat(e, file, name)
+      }
+    } else {
+      return readWordTemplateFromDocxFormat(e, file, name)
+    }
+  }
+
+  const notes: string[] = []
+  const items: Flat[] = []
+  const zip = readZip(rawBuf)
   const part = (n: string) => { const r = zip.get(n); return r ? parseXml(r().toString('utf8')) : undefined }
   const docXml = part('word/document.xml')
   if (!docXml) throw new Error('不是 Word 文档：包里没有 word/document.xml')

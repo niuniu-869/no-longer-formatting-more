@@ -9,8 +9,9 @@
 // 节和节本来就该不同的，只认规范（或模板）给那一部分另写了的：比如规范写了封面另有边距、这一节正好是封面那一节（不含正文章节），
 // 而且这一节对上了封面的那一条，这一节才不算全文边距的“不合”。子 agent 的判断只用在代码判不了的项上（目标说不出一个长度的，如“同范文”）。
 
-import type { Engine, FormatItem } from './engine.ts'
+import type { Engine, FormatItem, PageIssue, RelativePlacement } from './engine.ts'
 import { sameFontAlias } from './formatting.ts'
+import { provisional } from './labeling.ts'
 import type { WordSectionSpan } from './template.ts'
 
 /** docx-format 读出的一节（只用到这些字段）。 */
@@ -273,10 +274,17 @@ function classifyActualParagraphs(paras: readonly DocxParagraphInfo[], items: re
       continue
     }
     if (
-      /^第\s*[一二三四五六七八九十百零〇\d]+\s*[章节篇]/.test(trimmed) ||
-      /^chapter\s+\d+/i.test(trimmed) ||
-      (stLv === 1 && !/声明|授权|承诺/.test(sq)) ||
-      (region !== 'pre' && region !== 'toc' && region !== 'references' && /^\d{1,2}[\s　]+[\u4e00-\u9fffA-Za-z]/.test(trimmed) && trimmed.length <= 40 && !/[。！？；;]$/.test(trimmed))
+      region === 'toc' &&
+      (isSpecialNonBodyStyle(p) || /\t\s*(?:\d+|[IVXLCDM]+)\s*$/i.test(p.text) || /[.…·]{2,}\s*(?:\d+|[IVXLCDM]+)\s*$/i.test(trimmed))
+    ) {
+      continue
+    }
+    if (
+      !isSpecialNonBodyStyle(p) &&
+      (/^第\s*[一二三四五六七八九十百零〇\d]+\s*[章节篇]/.test(trimmed) ||
+        /^chapter\s+\d+/i.test(trimmed) ||
+        (stLv === 1 && !/声明|授权|承诺/.test(sq)) ||
+        (region !== 'pre' && region !== 'toc' && region !== 'references' && /^\d{1,2}[\s　]+[\u4e00-\u9fffA-Za-z]/.test(trimmed) && trimmed.length <= 40 && !/[。！？；;]$/.test(trimmed)))
     ) {
       region = 'main'
       push('一级标题', p)
@@ -396,6 +404,146 @@ function parseWordSpaceSpec(
 
 const TOC_ENTRY_PROPS: ReadonlySet<string> = new Set(['字体', '西文字体', '字号', '加粗', '行距'])
 
+const FIG_CAP_WORD_RE = /^续?(?:图|Figure|Fig\.?)\s*[\dA-Z一二三四五六七八九十]/i
+const TBL_CAP_WORD_RE = /^续?(?:表|Table|Tab\.?)\s*[\dA-Z一二三四五六七八九十]/i
+const NOTE_WORD_RE = /^(?:(?:资料|数据|图片?|文献|图表)?来源|(?:注|注释|说明|备注)\s*\d*|Source|Notes?)\s*[：:]/i
+const TBL_UNIT_WORD_RE = /^[（(]?\s*(?:计量)?单位\s*[：:]/
+
+function resolveWordPlacement(
+  e: Partial<Pick<Engine, 'parseRelativePlacement'>>,
+  part: '图注' | '表题' | '表注',
+  value: unknown,
+  say?: string,
+): RelativePlacement | undefined {
+  if (typeof e.parseRelativePlacement === 'function') {
+    return e.parseRelativePlacement(part, value, say)
+  }
+  const s = `${typeof value === 'string' ? value : ''} ${say ?? ''}`
+  if (part === '图注') {
+    if (/图[名题号][之的]?正?[左右]?上|图与图[名题号]之间/.test(s)) return { relation: 'above', anchor: '图题' }
+    if (/图[名题号][之的]?正?[左右]?下|图[之的]?[左右]?下/.test(s)) return { relation: 'below', anchor: '图题' }
+    return undefined
+  }
+  if (part === '表题') {
+    if (/表(?![题名号注])[格体]?[之的]?正?[左右]?下/.test(s)) return { relation: 'below', anchor: '表内文字' }
+    if (/表(?![题名号注])[格体头]?[之的]?正?[左右]?上/.test(s)) return { relation: 'above', anchor: '表内文字' }
+    return undefined
+  }
+  if (/表(?![题名号注])[格体头]?[之的]?正?[左右]?上/.test(s) && !/表(?![题名号注])[格体]?[之的]?正?[左右]?下/.test(s)) {
+    return { relation: 'above', anchor: '表内文字' }
+  }
+  if (/表(?![题名号注])[格体]?[之的]?正?[左右]?下|表底/.test(s)) return { relation: 'below', anchor: '表内文字' }
+  return undefined
+}
+
+function analyzeCaptionAndNoteOrders(paras: readonly DocxParagraphInfo[]) {
+  const isEmpty = (p: DocxParagraphInfo) => !p.inTable && p.text.replace(/[\s\u3000]+/g, '').length === 0
+  const styleText = (p: DocxParagraphInfo) => `${p.style?.id ?? ''} ${p.style?.name ?? ''} ${p.style?.displayName ?? ''}`
+  const isNotePara = (p: DocxParagraphInfo) =>
+    !p.inTable &&
+    !TBL_UNIT_WORD_RE.test(p.text.trim()) &&
+    (NOTE_WORD_RE.test(p.text.trim()) || /(?:图注|表注|(?:figure|table)\s*note)/i.test(styleText(p)))
+  const isTblCap = (p: DocxParagraphInfo) => !p.inTable && TBL_CAP_WORD_RE.test(p.text.trim())
+  const isFigCap = (p: DocxParagraphInfo) => !p.inTable && FIG_CAP_WORD_RE.test(p.text.trim())
+
+  const tableSpans: { start: number; end: number }[] = []
+  for (let i = 0; i < paras.length; i += 1) {
+    if (!paras[i]!.inTable) continue
+    const start = i
+    while (i + 1 < paras.length && paras[i + 1]!.inTable) i += 1
+    tableSpans.push({ start, end: i })
+  }
+
+  const claimedTblCaps = new Set<number>()
+  const claimedTblNotes = new Set<number>()
+  const tableCaptionOrders: { p: DocxParagraphInfo; actual: 'above' | 'below' }[] = []
+  const tableNoteOrders: { p: DocxParagraphInfo; actual: 'above' | 'below' }[] = []
+
+  // 第一遍扫描每张表格紧邻上方（表题通常在表上方；若把表注误放在表上方也一并识别）
+  for (const t of tableSpans) {
+    for (let k = t.start - 1; k >= Math.max(0, t.start - 4); k -= 1) {
+      const p = paras[k]!
+      if (p.inTable || claimedTblCaps.has(k) || claimedTblNotes.has(k)) break
+      if (isEmpty(p)) {
+        if (k - 1 >= 0 && isFigCap(paras[k - 1]!)) break
+        continue
+      }
+      if (TBL_UNIT_WORD_RE.test(p.text.trim())) continue
+      if (isTblCap(p)) {
+        claimedTblCaps.add(k)
+        tableCaptionOrders.push({ p, actual: 'above' })
+        continue
+      }
+      if (isNotePara(p) && !(k - 1 >= 0 && isFigCap(paras[k - 1]!)) && !(k + 1 < paras.length && isFigCap(paras[k + 1]!))) {
+        claimedTblNotes.add(k)
+        tableNoteOrders.push({ p, actual: 'above' })
+        continue
+      }
+      break
+    }
+  }
+
+  // 第二遍扫描每张表格紧邻下方（表注通常在表下方；若表题置于表下方也在此识别）
+  for (const t of tableSpans) {
+    const afterHits: { idx: number; kind: 'cap' | 'note'; p: DocxParagraphInfo }[] = []
+    for (let k = t.end + 1; k <= Math.min(paras.length - 1, t.end + 4); k += 1) {
+      const p = paras[k]!
+      if (p.inTable || claimedTblCaps.has(k) || claimedTblNotes.has(k)) break
+      if (isEmpty(p)) {
+        if (k + 1 < paras.length && (isFigCap(paras[k + 1]!) || isNotePara(paras[k + 1]!))) break
+        continue
+      }
+      if (isTblCap(p)) {
+        claimedTblCaps.add(k)
+        afterHits.push({ idx: k, kind: 'cap', p })
+        continue
+      }
+      if (isNotePara(p) && !(k + 1 < paras.length && isFigCap(paras[k + 1]!))) {
+        claimedTblNotes.add(k)
+        afterHits.push({ idx: k, kind: 'note', p })
+        continue
+      }
+      break
+    }
+    for (const h of afterHits) {
+      if (h.kind === 'cap') tableCaptionOrders.push({ p: h.p, actual: 'below' })
+      else tableNoteOrders.push({ p: h.p, actual: 'below' })
+    }
+  }
+  tableCaptionOrders.sort((a, b) => a.p.index - b.p.index)
+  tableNoteOrders.sort((a, b) => a.p.index - b.p.index)
+
+  const figNotePairs: { p: DocxParagraphInfo; cap: DocxParagraphInfo; actual: 'above' | 'below' }[] = []
+  for (let i = 0; i < paras.length; i += 1) {
+    const p = paras[i]!
+    if (p.inTable || claimedTblNotes.has(i) || !isNotePara(p)) continue
+    let matchedCap: DocxParagraphInfo | undefined
+    // 先找紧邻（距离 1），再找隔一段（距离 2，仅允许中间是另一条注文或图片空段，不跨正文长句或标题）
+    const candidates: { cap: DocxParagraphInfo; score: number }[] = []
+    for (const d of [-1, 1, -2, 2] as const) {
+      const j = i + d
+      if (j < 0 || j >= paras.length) continue
+      const cand = paras[j]!
+      if (!isFigCap(cand)) continue
+      if (Math.abs(d) === 1) {
+        candidates.push({ cap: cand, score: 0 })
+      } else {
+        const mid = paras[i + d / 2]!
+        if (mid.inTable) continue
+        if (isNotePara(mid)) candidates.push({ cap: cand, score: 1 })
+        else if (isEmpty(mid)) candidates.push({ cap: cand, score: 2 })
+      }
+    }
+    candidates.sort((a, b) => a.score - b.score)
+    matchedCap = candidates[0]?.cap
+    if (matchedCap) {
+      figNotePairs.push({ p, cap: matchedCap, actual: p.index < matchedCap.index ? 'above' : 'below' })
+    }
+  }
+
+  return { figNotePairs, tableCaptionOrders, tableNoteOrders }
+}
+
 function tocEntryLevel(p: DocxParagraphInfo): number | 'any' | undefined {
   if (p.inTable) return undefined
   const trimmed = p.text.trim()
@@ -414,7 +562,7 @@ function tocEntryLevel(p: DocxParagraphInfo): number | 'any' | undefined {
  * 绝不拿 0 段使用的空置样式充当 pass，也绝不拿 PDF 基线距去比 Word 段前段后。
  */
 export function judgeParagraphStyles(
-  e: Pick<Engine, 'matchesFont' | 'itemSizePt' | 'itemPt'>,
+  e: Pick<Engine, 'matchesFont' | 'itemSizePt' | 'itemPt'> & Partial<Pick<Engine, 'parseRelativePlacement'>>,
   items: readonly FormatItem[],
   docxFmt: unknown,
 ): { verdicts: Map<string, ParagraphVerdict>; emptyParts: ReadonlySet<string> } {
@@ -438,7 +586,73 @@ export function judgeParagraphStyles(
   }
   if (!tocAll.length) emptyParts.add('目录')
 
+  const orders = analyzeCaptionAndNoteOrders(paras)
+
   for (const it of items) {
+    if (it.prop === '位置' && !it.slot && !it.pair && it.level === undefined && (it.part === '图注' || it.part === '表题' || it.part === '表注')) {
+      const parsed = resolveWordPlacement(e, it.part, it.value, it.say)
+      if (parsed) {
+        const orderChecked: { p: DocxParagraphInfo; ok: boolean; desc: string; detail: string }[] = []
+        if (it.part === '图注') {
+          if (!orders.figNotePairs.length) {
+            emptyParts.add('图注')
+            continue
+          }
+          for (const x of orders.figNotePairs) {
+            const ok = x.actual === parsed.relation
+            const desc = x.actual === 'above' ? '在图题上方' : '在图题下方'
+            orderChecked.push({
+              p: x.p,
+              ok,
+              desc,
+              detail: `第${x.p.index}段图注位于第${x.cap.index}段图题${x.actual === 'above' ? '上方' : '下方'}`,
+            })
+          }
+        } else if (it.part === '表题') {
+          if (!orders.tableCaptionOrders.length) {
+            emptyParts.add('表题')
+            continue
+          }
+          for (const x of orders.tableCaptionOrders) {
+            const ok = x.actual === parsed.relation
+            const desc = x.actual === 'above' ? '在表格上方' : '在表格下方'
+            orderChecked.push({
+              p: x.p,
+              ok,
+              desc,
+              detail: `第${x.p.index}段表题位于表格${x.actual === 'above' ? '上方' : '下方'}`,
+            })
+          }
+        } else {
+          if (!orders.tableNoteOrders.length) {
+            emptyParts.add('表注')
+            continue
+          }
+          for (const x of orders.tableNoteOrders) {
+            const ok = x.actual === parsed.relation
+            const desc = x.actual === 'above' ? '在表格上方' : '在表格下方'
+            orderChecked.push({
+              p: x.p,
+              ok,
+              desc,
+              detail: `第${x.p.index}段表注位于表格${x.actual === 'above' ? '上方' : '下方'}`,
+            })
+          }
+        }
+        const badOrder = orderChecked.filter((c) => !c.ok)
+        verdicts.set(it.id, {
+          status: badOrder.length ? 'fail' : 'pass',
+          measured: badOrder.length
+            ? `${badOrder.slice(0, 4).map((c) => c.detail).join('；')}${badOrder.length > 4 ? `等${badOrder.length}处` : ''}`
+            : `${it.part}共${orderChecked.length}处均${orderChecked[0]!.desc}`,
+          why: badOrder.length
+            ? `代码按Word实际段落顺序核对：${badOrder.slice(0, 4).map((c) => c.detail).join('；')}，不合「${it.say}」`
+            : `代码按Word实际段落顺序核对：${it.part}共${orderChecked.length}处位置均符合「${it.say}」`,
+          paragraphs: badOrder.map((c) => c.p.index),
+        })
+        continue
+      }
+    }
     let list: DocxParagraphInfo[] = []
     let partLabel: string = it.part
     if (it.part === '目录') {
@@ -562,4 +776,33 @@ export function judgeParagraphStyles(
   }
 
   return { verdicts, emptyParts }
+}
+
+/**
+ * 纯代码快速审计 Word 原稿正文是否频繁使用“段首加粗短词同行接排起段”（几十毫秒，不调模型）。
+ */
+export function auditWordRunInHeadings(
+  e: Pick<Engine, 'ingestFile' | 'labelBlocks' | 'assemble' | 'detectRunInHeadings'>,
+  docxFile: string,
+): PageIssue | undefined {
+  try {
+    const raw = e.ingestFile(docxFile, {}).blocks
+    if (!raw.length) return undefined
+    const rules = e.labelBlocks(raw)
+    const labels = Object.fromEntries(provisional(rules))
+    const doc = e.assemble(raw, labels, {})
+    const det = e.detectRunInHeadings(doc)
+    if (!det.clusters.length) return undefined
+    const count = det.hits.length
+    if (!(count >= 3 || det.clusters.some((c) => c.hits.length >= 2))) return undefined
+    return {
+      kind: 'run-in-heading',
+      part: '四级标题',
+      prop: '编号格式',
+      pages: [],
+      message: `Word原稿正文有${count}处以加粗短词同行接排起段，学位论文通常建议改用带统一编号的次一级标题`,
+    }
+  } catch {
+    return undefined
+  }
 }

@@ -20,11 +20,12 @@ import zlib from 'node:zlib'
 import type { Doc, Engine, FlowEntry, PageLines, Profile } from './engine.ts'
 
 export interface PreflightIssue {
-  check: 'numbering' | 'kangxi' | 'invisible' | 'pagenum' | 'header' | 'blank' | 'declaration' | 'overlap'
+  check: 'numbering' | 'kangxi' | 'invisible' | 'pagenum' | 'header' | 'blank' | 'declaration' | 'overlap' | 'emoji'
   where: 'pdf' | 'word'
   /** 一句人话，引的原文不超过 20 字。 */
   what: string
   page?: number
+  pages?: number[]
   owner: 'typeset' | 'source'
 }
 
@@ -117,6 +118,11 @@ export function headingNumber(s: string): Num | undefined {
     return { path, own: path.at(-1)!, text: m[0], appendix: true }
   }
   if ((m = new RegExp(`^[（(【\\[](${CN_RE}+|\\d+)[）)】\\]]`).exec(s))) return one(cnInt(m[1]!), m[0])
+  if ((m = /^(\d{1,2})[.．]([A-Z])((?:[.．]\d+)*)(?![A-Za-z\d])/.exec(s))) {
+    const tail = m[3] ? m[3].slice(1).split(/[.．]/).map(Number) : []
+    const path = [Number(m[1]), letterNo(m[2]!), ...tail]
+    return { path, own: path.at(-1)!, text: m[0] }
+  }
   // 一两位数字起头（三位以上多半是年份，如“2020年以来”）
   if ((m = /^(\d{1,2}(?:[.．]\d+)*)(?!\d)/.exec(s))) {
     const path = m[1]!.split(/[.．]/).map(Number)
@@ -126,14 +132,46 @@ export function headingNumber(s: string): Num | undefined {
   return undefined
 }
 
-/** 图题表题开头的编号（原文，可带空白）：图2-1、表 3.2、Figure 1-1、Table A1。续表不算。 */
+/** 图题表题开头的编号（原文，可带空白）：图2-1、表 3.2、表 3.B.1、图 5.A.2、Figure 1-1、Table A1。续表不算。 */
 export function captionNumber(raw: string): (Num & { end: number }) | undefined {
-  const m = /^\s*(图|表|Figure|Fig\.?|Table|Tab\.?)\s*([A-Z](?![a-z]))?\s*[-.．]?\s*(\d+)(?:\s*[-.．—–‐−_]\s*(\d+))?/i.exec(raw)
-  if (!m) return undefined
-  const w = m[1]!.toLowerCase()
+  const pm = /^\s*(图|表|(?:figure|table)(?![a-z])|(?:fig|tab)(?:\.|(?![a-z])))/i.exec(raw)
+  if (!pm) return undefined
+  const w = pm[1]!.toLowerCase()
   const word = w === '图' || w === '表' ? w : w.startsWith('f') ? 'Figure' : 'Table'
-  const path = m[4] ? [Number(m[3]), Number(m[4])] : [Number(m[3])]
-  return { path, own: path.at(-1)!, text: squash(m[0]), word, ...(m[2] ? { letter: m[2].toUpperCase() } : {}), end: m[0].length }
+  let pos = pm[0].length
+  let letter: string | undefined
+  const lm = /^\s*([A-Z])(?![A-Za-z])\s*[-.．]?\s*(?=\d)/.exec(raw.slice(pos))
+  if (lm) {
+    letter = lm[1]!.toUpperCase()
+    pos += lm[0].length
+  }
+  const first = /^\s*[-.．]?\s*(\d{1,3})(?!\d)/.exec(raw.slice(pos))
+  if (!first) return undefined
+  pos += first[0].length
+  const path: number[] = [Number(first[1])]
+  for (let depth = 0; depth < 5; depth += 1) {
+    const segLetter = /^[-.．—–‐−_]([A-Z])(?![A-Za-z])/.exec(raw.slice(pos))
+    if (segLetter) {
+      path.push(letterNo(segLetter[1]!))
+      pos += segLetter[0].length
+      continue
+    }
+    const segNum = /^\s*[-.．—–‐−_]\s*(\d{1,3})(?!\d)/.exec(raw.slice(pos))
+    if (segNum) {
+      path.push(Number(segNum[1]))
+      pos += segNum[0].length
+      continue
+    }
+    break
+  }
+  return {
+    path,
+    own: path.at(-1)!,
+    text: squash(raw.slice(0, pos)),
+    word,
+    ...(letter ? { letter } : {}),
+    end: pos,
+  }
 }
 
 /** 参考文献开头的序号：[1]、［1］、1.、(1)；整段只有数字（Word 自动编号“%1”）也算。开头是年份这类不带括号、标点的数字不算。 */
@@ -180,7 +218,7 @@ function assignKeys<T extends { kind: Kind; level?: number; num?: Num; key?: str
         x.key = `h${lv}@${parent ?? -1}`
       }
     } else if (x.kind === 'caption' && x.num) {
-      x.key = `c:${x.num.word}${x.num.letter ?? ''}${x.num.path.length >= 2 ? `:${x.num.path[0]}` : ''}`
+      x.key = `c:${x.num.word}${x.num.letter ?? ''}${x.num.path.length >= 2 ? `:${x.num.path.slice(0, -1).join('.')}` : ''}`
     } else if (x.kind === 'ref' && x.num) x.key = 'r'
   })
   return seq
@@ -789,6 +827,172 @@ export async function preflight(e: Engine, input: PreflightInput): Promise<Prefl
   for (const r of unlabeledRefs) {
     const page = pageOf(r.id)
     issues.push({ check: 'numbering', where: 'pdf', what: `原稿这条参考文献没有编号（“${cut(squash(r.text))}”）`, ...(page ? { page } : {}), owner: 'source' })
+  }
+
+  // ---- 原稿体例硬伤确定性检查（owner='source'，不阻断 preflight.ok，同步透出给用户复核）
+  {
+    // 1) 裸表提醒：正文章节或附录中缺少表题的表格
+    const barePages: number[] = []
+    let bareCount = 0
+    for (const part of input.doc.parts) {
+      if (part.kind !== 'chapter' && part.kind !== 'appendix') continue
+      const blks = part.blocks as Block[]
+      for (let bi = 0; bi < blks.length; bi += 1) {
+        const b = blks[bi]!
+        if (b.kind !== 'table') continue
+        const hasCap = !!b.caption && squash(e.inlineText(b.caption.content)).length > 0
+        if (hasCap) continue
+        const prev = blks[bi - 1]
+        if (prev?.kind === 'paragraph' && prev.role === 'table-caption') continue
+        const next = blks[bi + 1]
+        const hasCellText = b.rows.some((row) => row.some((c) => squash(e.inlineText(c.content)).length > 0))
+        if (!hasCellText && next?.kind === 'paragraph' && next.role === 'figure-caption') continue
+        bareCount += 1
+        const pg = pageOf(b.id)
+        if (pg !== undefined && !barePages.includes(pg)) barePages.push(pg)
+      }
+    }
+    barePages.sort((a, b) => a - b)
+    if (bareCount > 0) {
+      const pgText = barePages.length ? `第${barePages.join('、')}页有` : '原稿有'
+      issues.push({
+        check: 'numbering',
+        where: 'pdf',
+        what: `${pgText}${bareCount}张表格缺少表题编号`,
+        ...(barePages[0] !== undefined ? { page: barePages[0], pages: barePages } : {}),
+        owner: 'source',
+      })
+    }
+
+    // 2) 正文/表格残留非正式 Emoji 或图形符号提醒（排除常规学术标点、箭头、几何符号）
+    const isInformalEmoji = (ch: string): boolean => {
+      const cp = ch.codePointAt(0)
+      if (cp === undefined || !/\p{Extended_Pictographic}/u.test(ch)) return false
+      if (
+        cp === 0x00a9 || cp === 0x00ae || cp === 0x203c || cp === 0x2049 || cp === 0x2122 || cp === 0x2139 ||
+        (cp >= 0x2194 && cp <= 0x21aa) || (cp >= 0x25a0 && cp <= 0x25ff) ||
+        cp === 0x2611 || cp === 0x2640 || cp === 0x2642 || cp === 0x267e || cp === 0x269b || cp === 0x26aa || cp === 0x26ab ||
+        cp === 0x2714 || cp === 0x2716 || cp === 0x2795 || cp === 0x2796 || cp === 0x2797 || cp === 0x27a1 ||
+        cp === 0x2934 || cp === 0x2935 || (cp >= 0x2b05 && cp <= 0x2b1c) || cp === 0x3030
+      ) {
+        return false
+      }
+      return true
+    }
+    const CONTENT_PART_KINDS = new Set(['abstract-zh', 'abstract-en', 'chapter', 'appendix', 'acknowledgements', 'references', 'achievements'])
+    let emojiHits = 0
+    const emojiPagesSet = new Set<number>()
+    const emojiSymbols: string[] = []
+    const scanTextForEmoji = (txt: string, pg: number | undefined) => {
+      for (const ch of txt) {
+        if (!isInformalEmoji(ch)) continue
+        emojiHits += 1
+        if (pg !== undefined) emojiPagesSet.add(pg)
+        if (!emojiSymbols.includes(ch) && emojiSymbols.length < 6) emojiSymbols.push(ch)
+      }
+    }
+    for (const part of input.doc.parts) {
+      if (!CONTENT_PART_KINDS.has(part.kind)) continue
+      for (const b of part.blocks as Block[]) {
+        const bPg = pageOf(b.id)
+        if ('content' in b) scanTextForEmoji(e.inlineText(b.content), bPg)
+        if (b.kind === 'table') {
+          if (b.caption) scanTextForEmoji(e.inlineText(b.caption.content), pageOf(b.caption.id) ?? bPg)
+          if (b.unit) scanTextForEmoji(e.inlineText(b.unit.content), pageOf(b.unit.id) ?? bPg)
+          for (const row of b.rows) for (const c of row) scanTextForEmoji(e.inlineText(c.content), bPg)
+          for (const n of b.notes) scanTextForEmoji(e.inlineText(n.content), pageOf(n.id) ?? bPg)
+        } else if (b.kind === 'figure') {
+          if (b.caption) scanTextForEmoji(e.inlineText(b.caption.content), pageOf(b.caption.id) ?? bPg)
+          for (const n of b.notes) scanTextForEmoji(e.inlineText(n.content), pageOf(n.id) ?? bPg)
+        }
+      }
+      for (const fn of part.footnotes) {
+        scanTextForEmoji(e.inlineText(fn.content), pageOf(fn.id))
+      }
+    }
+    if (emojiHits > 0) {
+      const emojiPages = [...emojiPagesSet].sort((a, b) => a - b)
+      const pgPrefix = emojiPages.length ? `第${emojiPages.join('、')}页` : '原稿正文或表格中'
+      issues.push({
+        check: 'emoji',
+        where: 'pdf',
+        what: `${pgPrefix}残留非正式表情或图形符号“${emojiSymbols.join('')}”（共${emojiHits}处）`,
+        ...(emojiPages[0] !== undefined ? { page: emojiPages[0], pages: emojiPages } : {}),
+        owner: 'source',
+      })
+    }
+
+    // 3) 引文体例与顺序编码制冲突提醒
+    if (input.profile) {
+      const nonDefaultAuthorYear = input.profile.items.some(
+        (it) =>
+          it.source.kind !== 'default' &&
+          (it.part === '参考文献' || it.part === '引用标注') &&
+          /(?:著者|作者).{0,4}(?:出版)?年|author[-–\s]*year|\bAPA\b/i.test(`${String(it.value)} ${it.say ?? ''}`),
+      )
+      const nonDefaultSeq = input.profile.items.some(
+        (it) =>
+          it.source.kind !== 'default' &&
+          ((it.part === '参考文献' && it.prop === '编号格式' && /\[\s*1\s*\]|［\s*1\s*］/.test(String(it.value))) ||
+            (it.part === '参考文献' && (it.prop === '顺序' || it.prop === '其他') && /(?:出现|引用).{0,6}(?:先后|顺序|次序)|顺序编码/.test(`${String(it.value)} ${it.say ?? ''}`)) ||
+            (it.part === '引用标注' && it.prop === '位置' && it.value === 'super') ||
+            (it.part === '引用标注' && /\[\s*1\s*\]|上标|顺序编码/.test(`${String(it.value)} ${it.say ?? ''}`))),
+      )
+      const wantsSeqCite =
+        !(nonDefaultAuthorYear && !nonDefaultSeq) &&
+        input.profile.items.some(
+          (it) =>
+            (it.part === '参考文献' && it.prop === '编号格式' && /\[\s*1\s*\]|［\s*1\s*］/.test(String(it.value))) ||
+            (it.part === '参考文献' && (it.prop === '顺序' || it.prop === '其他') && /(?:出现|引用).{0,6}(?:先后|顺序|次序)|顺序编码/.test(`${String(it.value)} ${it.say ?? ''}`)) ||
+            (it.part === '引用标注' && it.prop === '位置' && it.value === 'super'),
+        )
+      if (wantsSeqCite) {
+        const citeSuperRequired = e.findItem(input.profile, '引用标注', '位置')?.value === 'super'
+        let seqCiteCount = 0
+        let authorYearCount = 0
+        const citePagesSet = new Set<number>()
+        const parenCiteRe = /[（(]\s*(?:[A-Z][A-Za-z'-]+(?:\s+(?:et\s+al\.?|and|&)\s*[A-Z]?[A-Za-z'-]*|\s*等)?|[\u4e00-\u9fff]{2,8}(?:[和与、][\u4e00-\u9fff]{2,8}|等)?)\s*[,，]\s*(?:19|20)\d{2}[a-z]?(?:\s*[;；][^（）()]{1,40})?\s*[）)]/g
+        const narrativeCiteRe = /(?:[A-Z][A-Za-z'-]{1,24}(?:\s+et\s+al\.?|\s+(?:and|&)\s+[A-Z][A-Za-z'-]{1,24}|\s*等)?)\s*[（(](?:19|20)\d{2}[a-z]?[）)]/g
+        const countInlineSeqCites = (inlines: Parameters<Engine['inlineText']>[0]) => {
+          for (const node of inlines) {
+            if (node.t === 'cite') seqCiteCount += 1
+            else if (node.t === 'text' && node.sup && /\[\s*\d+/.test(node.text)) seqCiteCount += 1
+          }
+          if (!citeSuperRequired) {
+            const plain = e.inlineText(inlines)
+            for (const _ of plain.matchAll(/\[\s*\d{1,3}(?:\s*[-–—,，]\s*\d{1,3})*\s*\]/g)) seqCiteCount += 1
+          }
+        }
+        for (const part of input.doc.parts) {
+          if (part.kind !== 'chapter') continue
+          for (const b of part.blocks as Block[]) {
+            if ('content' in b) countInlineSeqCites(b.content)
+            if (b.kind === 'paragraph' && b.role === 'body') {
+              const txt = e.inlineText(b.content)
+              let blockHits = 0
+              for (const _ of txt.matchAll(parenCiteRe)) blockHits += 1
+              const stripped = txt.replace(parenCiteRe, ' ')
+              for (const _ of stripped.matchAll(narrativeCiteRe)) blockHits += 1
+              if (blockHits > 0) {
+                authorYearCount += blockHits
+                const pg = pageOf(b.id)
+                if (pg !== undefined) citePagesSet.add(pg)
+              }
+            }
+          }
+        }
+        if (seqCiteCount === 0 && authorYearCount >= 3) {
+          const citePages = [...citePagesSet].sort((a, b) => a - b)
+          issues.push({
+            check: 'numbering',
+            where: 'pdf',
+            what: '正文检出多处著者-出版年括号引文，未使用规范要求的方括号顺序编码上标，请核对正文引文与文末文献顺序',
+            ...(citePages[0] !== undefined ? { page: citePages[0], pages: citePages } : {}),
+            owner: 'source',
+          })
+        }
+      }
+    }
   }
 
   // ---- PDF：每个编号对得上原稿

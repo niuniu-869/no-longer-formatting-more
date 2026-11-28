@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { fontFileForPdf, type FontTable } from '../fonts.ts'
+import { boldFaceFileForPdf, fontFileForPdf, type FontTable } from '../fonts.ts'
 import { type Doc, textUnits } from '../model.ts'
 import { findItem, type Profile } from '../profile.ts'
 
@@ -122,14 +122,18 @@ export function aliasFaces(fonts: FontTable, aliases: Readonly<Record<string, re
   for (const [name, files] of Object.entries(fonts)) {
     const latin = !hasGlyph(fonts, name, 0x4e00)
     const range = latin ? `;unicode-range:${latinRange}` : ''
+    const regFile = fontFileForPdf(files.regular)
+    const boldFile = boldFaceFileForPdf(files)
+    const italicFile = files.italic ? fontFileForPdf(files.italic) : undefined
+    const boldItalicFile = files.boldItalic ? fontFileForPdf(files.boldItalic) : undefined
     for (const alias of new Set([name, ...(aliases[name] ?? [])])) {
       if (skip.has(alias)) continue
       const fam = JSON.stringify(alias)
-      const face = (file: string, weight: number, style: string) => `@font-face{font-family:${fam};src:url("${pathToFileURL(fontFileForPdf(file)).href}");font-weight:${weight};font-style:${style}${range}}`
-      out.push(face(files.regular, 400, 'normal'))
-      if (files.bold) out.push(face(files.bold, 700, 'normal'))
-      if (files.italic) out.push(face(files.italic, 400, 'italic'))
-      if (files.boldItalic) out.push(face(files.boldItalic, 700, 'italic'))
+      const face = (file: string, weight: number, style: string) => `@font-face{font-family:${fam};src:url("${pathToFileURL(file).href}");font-weight:${weight};font-style:${style}${range}}`
+      out.push(face(regFile, 400, 'normal'))
+      if (boldFile) out.push(face(boldFile, 700, 'normal'))
+      if (italicFile) out.push(face(italicFile, 400, 'italic'))
+      if (boldItalicFile) out.push(face(boldItalicFile, 700, 'italic'))
     }
   }
   return out.join('\n')
@@ -268,6 +272,8 @@ interface SysFont {
   file: string
   /** 正体（Regular、Book 这类）：挑字体时排在粗体、斜体前面。 */
   plain: boolean
+  /** 彩色/Emoji 字体：只在单色矢量字体都没有这个字时兜底。 */
+  emoji: boolean
 }
 const sysCache = new Map<number, SysFont[]>()
 function systemFontsWith(cp: number): SysFont[] {
@@ -279,8 +285,13 @@ function systemFontsWith(cp: number): SysFont[] {
     out = txt
       .split('\n')
       .map((l) => l.split('\t'))
-      .filter(([file, index, family]) => file && family && index === '0' && /\.(ttf|otf|ttc|otc)$/i.test(file) && !/emoji/i.test(family))
-      .map(([file, , family, style]) => ({ family: family!, file: file!, plain: /^(regular|book|normal|roman|medium)$/i.test(style ?? '') }))
+      .filter(([file, index, family]) => file && family && index === '0' && /\.(ttf|otf|ttc|otc)$/i.test(file) && (cp >= 0x2000 || !/emoji/i.test(family)))
+      .map(([file, , family, style]) => ({
+        family: family!,
+        file: file!,
+        plain: /^(regular|book|normal|roman|medium)$/i.test(style ?? ''),
+        emoji: /emoji/i.test(family!) || /emoji/i.test(file!),
+      }))
       .filter((x) => fontCoverage(x.file)?.has(cp))
   } catch {
     out = []
@@ -347,7 +358,7 @@ export function prepareGlyphs(doc: Doc, profile: Profile, fonts: FontTable, opts
       const best = [...cands.values()]
         .map((x) => ({ ...x, n: rest.filter((ch) => x.chars.has(ch)).length }))
         .filter((x) => x.n > 0)
-        .sort((a, b) => b.n - a.n || rank(a) - rank(b) || Number(b.plain) - Number(a.plain) || a.family.localeCompare(b.family) || a.file.localeCompare(b.file))[0]
+        .sort((a, b) => Number(a.emoji) - Number(b.emoji) || b.n - a.n || rank(a) - rank(b) || Number(b.plain) - Number(a.plain) || a.family.localeCompare(b.family) || a.file.localeCompare(b.file))[0]
       if (!best) break
       const name = table[best.family] ? `${best.family}（${path.basename(best.file)}）` : best.family
       table[name] = { regular: best.file, fallback: 'system' }

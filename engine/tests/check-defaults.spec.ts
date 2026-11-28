@@ -108,7 +108,7 @@ describe('推法', () => {
     expect(why('page.top')).toContain('没有自己的行')
   })
 
-  it('左对齐又有缩进的、正文到脚注、写成倍数的行距、文字说明的位置，不推', () => {
+  it('左对齐又有缩进的、正文到脚注、写成倍数的行距、非图表文字说明的位置，不推；图表相对位置推为 order', () => {
     const q: Profile = {
       ...p,
       items: [
@@ -116,11 +116,18 @@ describe('推法', () => {
         it0({ id: 'ref.hang', part: '参考文献', prop: '悬挂缩进', value: 21, unit: '磅' }),
         it0({ id: 'gap.body-fn', part: '脚注', prop: '段前', pair: { from: '正文', to: '脚注' }, value: 31.4, unit: '磅' }),
         it0({ id: 'h2.pitch', part: '二级标题', prop: '行距', value: 1.5, unit: '倍' }),
+        it0({ id: 'ref.position', part: '参考文献', prop: '位置', value: '正文后另起页', unit: '无' }),
         it0({ id: 'tcap.position', part: '表题', prop: '位置', value: '表上方', unit: '无' }),
         it0({ id: 'eq.align', part: '公式', prop: '对齐', value: 'left', unit: '无' }),
       ],
     }
-    for (const x of q.items) if (x.id !== 'ref.hang') expect(resolveCheck(x, q).from, x.id).toBe('none')
+    for (const x of q.items) {
+      if (x.id !== 'ref.hang' && x.id !== 'tcap.position') expect(resolveCheck(x, q).from, x.id).toBe('none')
+    }
+    expect(resolveCheck(get(q, 'tcap.position'), q)).toEqual({
+      from: 'default',
+      check: { metric: 'order', of: '表题', relation: 'above', anchor: '表内文字' },
+    })
     // 悬挂缩进本身照量：首行比续行靠左
     expect(resolveCheck(get(q, 'ref.hang'), q).check).toEqual({ metric: 'indent', of: '参考文献', target: -21, tol: 0.1 })
   })

@@ -960,8 +960,8 @@ button.row:hover {
 }
 
 .column > .stage {
-  height: min(76vh, 740px);
-  min-height: 300px;
+  height: min(54vh, 520px);
+  min-height: 260px;
 }
 
 .tools {

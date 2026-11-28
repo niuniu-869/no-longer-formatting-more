@@ -95,8 +95,8 @@ export interface RawBlock {
   table?: { rows: RawCell[][]; headerRows?: number; widths?: number[] }
   /** shape 为 image 时的图片。src 是读入时解出的文件路径；宽高 pt。 */
   image?: { src: string; width?: number; height?: number }
-  /** shape 为 equation 时的公式源。 */
-  math?: { tex?: string; mathml?: string }
+  /** shape 为 equation 时的公式源（omml 为原稿 Word 原生 <m:oMath> XML，导出 Word 时优先无损写回）。 */
+  math?: { tex?: string; mathml?: string; omml?: string }
 }
 
 const RawCellSchema: z.ZodType<RawCell> = z.object({
@@ -126,7 +126,7 @@ export const RawBlockSchema: z.ZodType<RawBlock> = z.object({
     .object({ rows: z.array(z.array(RawCellSchema)), headerRows: z.number().int().nonnegative().optional(), widths: z.array(z.number().nonnegative()).optional() })
     .optional(),
   image: z.object({ src: z.string(), width: z.number().optional(), height: z.number().optional() }).optional(),
-  math: z.object({ tex: z.string().optional(), mathml: z.string().optional() }).optional(),
+  math: z.object({ tex: z.string().optional(), mathml: z.string().optional(), omml: z.string().optional() }).optional(),
 })
 
 // ---------------------------------------------------------------- 角色标签
@@ -270,7 +270,7 @@ export interface Figure {
 export interface Equation {
   kind: 'equation'
   id: string
-  math: { tex?: string; mathml?: string }
+  math: { tex?: string; mathml?: string; omml?: string }
   /** 公式的文字形式（读入时有就记），参与全文核对。 */
   content: Inline[]
 }
@@ -395,7 +395,7 @@ const BlockSchema: z.ZodType<Block> = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('equation'),
     id: z.string().min(1),
-    math: z.object({ tex: z.string().optional(), mathml: z.string().optional() }),
+    math: z.object({ tex: z.string().optional(), mathml: z.string().optional(), omml: z.string().optional() }),
     content: z.array(InlineSchema),
   }),
   z.object({ kind: z.literal('ref'), id: z.string().min(1), label: z.string().optional(), content: z.array(InlineSchema) }),
@@ -607,7 +607,7 @@ export class AssembleError extends Error {
  * 后面要跟空白（“第X章”“一、”“（一）”等自带分隔标点的可以不跟空白）；三位以上的单个数字不算（多半是年份，如“1992 年以来”）。
  */
 const LABEL_RE =
-  /^(第[一二三四五六七八九十百零〇\d]+[章节篇部]|附录\s*[A-Z](?=\s)|[A-Z](?:\.\d+)+(?=\s)|[一二三四五六七八九十百零〇]+[、.．]|[（(][一二三四五六七八九十百零〇\d]{1,3}[）)]|\d{1,2}、(?=\S)|\d+(?:\.\d+)+(?=\s)|\d{1,2}(?=\s))\s*/
+  /^(第[一二三四五六七八九十百零〇\d]+[章节篇部]|附录\s*[A-Z](?=\s)|[A-Z](?:\.\d+)+(?=\s)|\d{1,2}[.．][A-Z](?:[.．]\d+)*(?=\s)|[一二三四五六七八九十百零〇]+[、.．]|[（(][一二三四五六七八九十百零〇\d]{1,3}[）)]|\d{1,2}、(?=\S)|\d+(?:\.\d+)+(?=\s)|\d{1,2}[.．](?=\s|[^\d.．\s])|\d{1,2}(?=\s))\s*/
 
 /**
  * 把标题开头的编号拆出来。只拆不改：编号 + 剩余文字 + 被吃掉的空白 = 原文。
@@ -622,11 +622,13 @@ export function splitHeadingLabel(content: Inline[], numbering?: string): { labe
   return { label: m[1], content: [{ ...first, text: first.text.slice(m[0].length) }, ...content.slice(1)] }
 }
 
-/** 参考文献条目开头的 "[1]"、"［1］"、"1." 序号。 */
+/** 参考文献条目开头的 "[1]"、"［1］"、"1." 序号；无序列表圆点符号不算参考文献序号。 */
 const REF_LABEL_RE = /^([[［]\d+[\]］]|\d+\.)[\s　]*/
+const REF_BULLET_RE = /^[•·●○◦▪▫◆◇➢✓\-–—]+$/
 
 function splitRefLabel(content: Inline[], numbering?: string): { label?: string; content: Inline[] } {
-  if (numbering) return { label: numbering, content }
+  const cleanNum = numbering && !REF_BULLET_RE.test(numbering.trim()) ? numbering : undefined
+  if (cleanNum) return { label: cleanNum, content }
   const first = content[0]
   if (!first || first.t !== 'text') return { content }
   const m = REF_LABEL_RE.exec(first.text)

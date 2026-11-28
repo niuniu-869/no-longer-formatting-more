@@ -162,12 +162,70 @@ function original(e: Engine, doc: Doc): { items: { text: string; from: string }[
   return { items: uniq, pool, fromMeta, fromBlocks }
 }
 
-/** 一行切成段：字之间空得多（超过 0.6 个字）、空白、下划线、冒号处断开；冒号前的一段是栏目名。 */
+/** 常见封面、声明页固定栏目名（字间留空或分散对齐如“学　　号”“专 业 名 称”时整段作为栏目名，不当编造内容）。 */
+const STANDARD_COVER_LABELS = new Set([
+  '学校代码', '单位代码', '院校代码', '代码', '分类号', '中图分类号', '图书分类号', '密级', '论文密级', '保密级别', 'UDC', '编号', '论文编号',
+  '学号', '研究生学号', '学生学号', '作者学号', '申请号',
+  '作者姓名', '论文作者', '学生姓名', '研究生姓名', '申请人姓名', '学位申请人', '姓名', '作者', '研究生', '申请人',
+  '指导教师', '指导教师姓名', '导师', '导师姓名', '指导老师', '校内导师', '合作导师', '副导师', '第二导师', '校外导师', '行业导师', '企业导师', '实践导师',
+  '专业名称', '学科专业', '学科专业名称', '专业', '学科', '一级学科', '二级学科', '专业学位类别', '专业学位名称', '专业领域', '领域名称', '工程领域',
+  '研究方向', '研究领域', '方向',
+  '学位类别', '学位类型', '学位级别', '申请学位级别', '申请学位类别', '申请学位', '论文类型',
+  '所在学院', '培养单位', '学院', '学院名称', '院系', '所在院系', '培养学院', '所在单位', '学位授予单位', '授予学位单位', '工作单位', '申请人单位',
+  '提交日期', '论文提交日期', '论文完成日期', '完成日期', '提交时间', '完成时间', '论文日期', '答辩日期', '论文答辩日期', '学位授予日期', '日期',
+  '答辩委员会主席', '论文评阅人', '评阅人', '答辩委员会委员',
+  '作者签名', '导师签名', '指导教师签名', '学位论文作者签名', '签字日期',
+  '论文题目', '中文题目', '英文题目', '外文题目',
+])
+
+/** 一行切成段：字之间空得多（超过 0.6 个字）、空白、下划线、冒号处断开；冒号前的一段及分散对齐的标准封面栏目名记为 label。 */
 function lineSegments(line: Line): { text: string; label: boolean }[] {
   const runs = [...line.runs].sort((a, b) => a.x0 - b.x0)
+  // 先识别字间留空或分散对齐的中文栏目名（如“密　　级：”“专 业 名 称”）
+  const nonSpace = runs.filter((r) => !r.space && r.text.trim().length > 0)
+  let prefixMerged = 0
+  let prefixLabel = false
+  if (nonSpace.length >= 2) {
+    let acc = ''
+    for (let k = 0; k < Math.min(nonSpace.length, 10); k++) {
+      const cur = nonSpace[k]!
+      const cleanCur = cur.text.replace(/[\s　:：_＿‗﹍﹎﹏]+/g, '')
+      if (!cleanCur || !/^[\u4e00-\u9fffA-Za-z.]+$/.test(cleanCur)) break
+      if (k > 0) {
+        const prev = nonSpace[k - 1]!
+        if (cur.x0 - prev.x1 > 4.5 * Math.max(cur.size, prev.size)) break
+      }
+      acc += cleanCur
+      const nextRun = nonSpace[k + 1]
+      const followedByBoundary =
+        COLON.test(cur.text) ||
+        !nextRun ||
+        COLON.test(nextRun.text) ||
+        nextRun.x0 - cur.x1 > 0.6 * cur.size
+      if (acc.length >= 2 && followedByBoundary && STANDARD_COVER_LABELS.has(acc)) {
+        prefixMerged = k + 1
+        prefixLabel = true
+      }
+    }
+  }
+  const out: { text: string; label: boolean }[] = []
+  let startRunIdx = 0
+  if (prefixMerged > 0 && prefixLabel) {
+    const lastMerged = nonSpace[prefixMerged - 1]!
+    const mergedText = nonSpace
+      .slice(0, prefixMerged)
+      .map((r) => r.text.replace(/[:：_＿‗﹍﹎﹏\s　]+/g, ''))
+      .join('')
+    if (mergedText) out.push({ text: mergedText, label: true })
+    startRunIdx = runs.indexOf(lastMerged) + 1
+    // 跳过紧随其后的独立冒号 run
+    while (startRunIdx < runs.length && /^[\s　:：]*$/.test(runs[startRunIdx]!.text)) startRunIdx++
+  }
+
   let s = ''
   let end = Number.NEGATIVE_INFINITY
-  for (const r of runs) {
+  for (let idx = startRunIdx; idx < runs.length; idx++) {
+    const r = runs[idx]!
     if (r.space) {
       s += ' '
     } else {
@@ -177,11 +235,35 @@ function lineSegments(line: Line): { text: string; label: boolean }[] {
     end = Math.max(end, r.x1)
   }
   const toks = s.match(/[^\s　_＿‗﹍﹎﹏:：]+|[:：]/gu) ?? []
-  const out: { text: string; label: boolean }[] = []
-  toks.forEach((t, i) => {
-    if (COLON.test(t) && t.length === 1) return
-    out.push({ text: t, label: i + 1 < toks.length && COLON.test(toks[i + 1]!) && [...t].length <= 12 })
-  })
+  // 合并分散对齐或字间带空格的标准栏目名（含无冒号表格栏，如“专 业 名 称”“完 成 日 期”，以及后半行“密　　级：”）
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i]!
+    if (COLON.test(t) && t.length === 1) continue
+    let matchedEnd = -1
+    let matchedText = ''
+    if (/^[\u4e00-\u9fffA-Za-z.]{1,6}$/.test(t)) {
+      let acc = t
+      for (let j = i + 1; j < Math.min(toks.length, i + 8); j++) {
+        const tj = toks[j]!
+        if (COLON.test(tj) || !/^[\u4e00-\u9fffA-Za-z.]{1,6}$/.test(tj)) break
+        acc += tj
+        if (STANDARD_COVER_LABELS.has(acc)) {
+          matchedEnd = j
+          matchedText = acc
+        }
+      }
+    }
+    if (matchedEnd > i) {
+      out.push({ text: matchedText, label: true })
+      i = matchedEnd
+      if (i + 1 < toks.length && COLON.test(toks[i + 1]!) && toks[i + 1]!.length === 1) i += 1
+      continue
+    }
+    const isLabel =
+      (i + 1 < toks.length && COLON.test(toks[i + 1]!) && [...t].length <= 12) ||
+      STANDARD_COVER_LABELS.has(t)
+    out.push({ text: t, label: isLabel })
+  }
   // 英文行末断词的连字符
   const last = out.at(-1)
   if (last && /[A-Za-z]-$/.test(last.text)) last.text = last.text.slice(0, -1)
@@ -206,12 +288,22 @@ function htmlTokens(html: string, meta: Doc['meta']): string[] {
   return (s.match(/[^\s　_＿‗﹍﹎﹏:：]+/gu) ?? []).filter((t) => HAS_CONTENT.test(t))
 }
 
-/** 这一页用的是档案里哪一份自定义页面（同引擎 cover-group.ts 的键）。 */
-function customHtml(p: GuardPage, pages: Record<string, string> | undefined): { key: string; html: string } | undefined {
+/** 这一页用的是档案里哪一份自定义页面（同引擎 cover-group.ts 的键；多页声明按 ~decl-N 对应切分后的单页片段）。 */
+function customHtml(e: Engine, p: GuardPage, pages: Record<string, string> | undefined): { key: string; html: string } | undefined {
   if (!pages) return undefined
   const keys = p.kind === 'declaration' ? ['declaration', '声明页'] : p.part === '~title-zh' ? ['title-zh', '题名页'] : p.part === '~title-en' ? ['title-en', '英文题名页'] : p.part === '~cover' ? ['cover', '封面'] : []
   const key = keys.find((k) => pages[k] !== undefined)
-  return key ? { key, html: pages[key]! } : undefined
+  if (!key) return undefined
+  const raw = pages[key]!
+  if (p.kind === 'declaration' && typeof (e as { splitCustomDeclarationPages?: (s: string) => string[] }).splitCustomDeclarationPages === 'function') {
+    const chunks = (e as unknown as { splitCustomDeclarationPages: (s: string) => string[] }).splitCustomDeclarationPages(raw)
+    const m = /^~decl-(\d+)$/.exec(p.part)
+    if (m && chunks.length > 1) {
+      const idx = Number(m[1]) - 1
+      if (idx >= 0 && idx < chunks.length) return { key, html: chunks[idx]! }
+    }
+  }
+  return { key, html: raw }
 }
 
 /** 字体嵌入：pdffonts（逐页），没有时用 mutool。返回每页没嵌入的字体名；两个工具都用不了时返回 undefined。 */
@@ -271,6 +363,8 @@ export async function coverGuard(
     doc: Doc
     /** 规范、模板、范文里抽出来的文字。 */
     allowedText: string
+    /** 原稿开头（如副标题、题注行）的补充文字池：只用于核对“不编”，不额外要求原样印出。 */
+    extraPool?: readonly string[]
     /** 排这份 PDF 用的档案（可选）：用它的 pages 核自定义页面写的字有没有印出来。 */
     profile?: Pick<Profile, 'pages'>
   },
@@ -302,7 +396,7 @@ export async function coverGuard(
   for (const it of orig.items) if (!coverText.includes(clean(it.text))) missing.push(`${it.from}「${it.text}」`)
 
   // 2. 不编：每段字都有出处；编号、日期只认原稿
-  const origPool = fold(orig.pool.join('\u0001'))
+  const origPool = fold([...orig.pool, ...(input.extraPool ?? [])].join('\u0001'))
   const allowed = fold(input.allowedText)
   const seen = new Set<string>()
   for (const p of pages) {
@@ -353,7 +447,7 @@ export async function coverGuard(
   for (const [part, ps] of perPart) if (ps.length > 1) overflow.push(`封面这一组里同一部分（${part}）排成了 ${ps.length} 页（第 ${ps.join('、')} 页），一页没排下`)
   if (input.profile?.pages) {
     for (const p of pages) {
-      const c = customHtml(p, input.profile.pages)
+      const c = customHtml(e, p, input.profile.pages)
       const pl = byPage.get(p.page)
       if (!c || !pl) continue
       const text = pl.lines.map((l) => clean(l.text)).join('')

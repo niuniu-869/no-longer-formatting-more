@@ -13,6 +13,7 @@ import {
   type PartName,
   type Profile,
 } from '../profile.ts'
+import { resolveFigurePlacement } from '../placement.ts'
 import { type FootSpec, resolveFootnote } from './footnote-spec.ts'
 
 /** 一个部位的文字样式。长度 pt。 */
@@ -169,7 +170,7 @@ export function resolveLayout(profile: Profile, required: readonly PartName[] = 
       size: need(size, `${part}/字号`),
       bold: findItem(profile, part, '加粗')?.value === true,
       italic: findItem(profile, part, '斜体')?.value === true,
-      align: alignIt && (ALIGNS as readonly unknown[]).includes(alignIt.value) ? (alignIt.value as Align) : 'left',
+      align: alignIt && (ALIGNS as readonly unknown[]).includes(alignIt.value) ? (alignIt.value as Align) : part === '公式' ? 'center' : 'left',
       indent: indentIt && size !== undefined ? (itemIndentPt(indentIt, size) ?? 0) : 0,
       // 标题等没写行距的，取正文行距
       pitch: (pitchIt ? itemPt(pitchIt) : undefined) ?? bodyPitch,
@@ -208,12 +209,7 @@ export function resolveLayout(profile: Profile, required: readonly PartName[] = 
   // 图名在图上方还是下方；资料来源在图名之上还是之下（文字说明，如“图下方”“图名之上”）
   let figure: LayoutSpec['figure']
   if (styles.has('图') || styles.has('图题') || styles.has('图注')) {
-    const cap = findItem(profile, '图题', '位置')?.value
-    const note = findItem(profile, '图注', '位置')?.value
-    figure = {
-      captionAbove: typeof cap === 'string' && cap.includes('上'),
-      notesBeforeCaption: typeof note === 'string' && /图[名题]之?上/.test(note),
-    }
+    figure = resolveFigurePlacement(profile)
   }
 
   // 公式编号的右端（公式/右边距：编号右端到纸边）

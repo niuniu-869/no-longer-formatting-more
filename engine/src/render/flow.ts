@@ -1,7 +1,7 @@
 // 排版流：Doc 的块拆成一串“流项”，每项是一个块级元素（标题、段落；以后是表名、表、资料来源……）。
 // 每项带部位名（决定样式和前后间距）和它的文字单元（用来和 PDF 对照）。
 
-import { type Block, type Doc, type Inline, inlineText, type Part } from '../model.ts'
+import { type Block, type Doc, type Heading, type Inline, inlineText, type Part } from '../model.ts'
 import type { PartName } from '../profile.ts'
 import type { LayoutSpec } from './layout.ts'
 
@@ -120,7 +120,24 @@ export function buildFlow(doc: Doc, spec: LayoutSpec, renderers: Partial<Record<
 
 /** 另起页的部位在同一部分里跟在标题或首段后面出现（摘要各段、第二条参考文献）：不另起页。注意不要和表格的 nlfm-cont 撞名。 */
 export const CONT_START_CLASS = 'nlfm-cont-part'
+export const HEADING_PART: Record<Heading['level'], PartName> = { 1: '一级标题', 2: '二级标题', 3: '三级标题', 4: '四级标题' }
 export const HEADING_PARTS: ReadonlySet<PartName> = new Set<PartName>(['一级标题', '二级标题', '三级标题', '四级标题'])
+
+/**
+ * 原稿（如 Markdown 的 `#### *标题*`）把整条标题标为斜体做层级强调时，若档案未明确要求该级标题斜体，
+ * 在渲染 HTML 与导出 DOCX 时剥除整条标题的斜体标记；若标题中仅局部外文词或变量为斜体（存在非空白正体片段），则保留局部斜体不动。
+ * 不改动 Doc 原文字符。
+ */
+export function stripWholeHeadingItalic(content: readonly Inline[], keepItalic = false): Inline[] {
+  if (keepItalic) return [...content]
+  const nonBlankTexts = content.filter((x): x is Extract<Inline, { t: 'text' }> => x.t === 'text' && /\S/.test(x.text))
+  if (!nonBlankTexts.length || !nonBlankTexts.every((x) => x.i === true)) return [...content]
+  return content.map((x) => {
+    if (x.t !== 'text' || !x.i) return x
+    const { i: _, ...rest } = x
+    return rest
+  })
+}
 /** 这一项的部位是另起页的，而且是这一部分里真正另起页的那一项（标题照旧每个都另起页）。 */
 export function startsPage(it: Pick<FlowItem, 'part' | 'cls'>, spec: LayoutSpec): boolean {
   return !!spec.styles.get(it.part)?.start && !it.cls?.split(' ').includes(CONT_START_CLASS)

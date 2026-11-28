@@ -19,6 +19,7 @@ import fs from 'node:fs'
 import nodePath from 'node:path'
 import type { Clues, Inline, RawBlock, RawCell } from '../model.ts'
 import { finishInlines } from './inline.ts'
+import { parseOmml } from './omml.ts'
 import { codeOf, fromSymbolFont } from './symbol.ts'
 import { Numbering } from './numbering.ts'
 import { allText, descendants, kid, kids, onOff, parseXml, path, type XEl } from './xml.ts'
@@ -205,9 +206,12 @@ interface Collect {
   chars: number
   boldChars: number
   mathChars: number
+  ommlCount: number
+  ommlMathml?: string
+  ommlXml?: string
 }
 
-const newCollect = (): Collect => ({ segs: [], fields: new Set(), notes: [], boxes: [], shapes: [], breakBefore: false, breakAfter: false, sizes: new Map(), chars: 0, boldChars: 0, mathChars: 0 })
+const newCollect = (): Collect => ({ segs: [], fields: new Set(), notes: [], boxes: [], shapes: [], breakBefore: false, breakAfter: false, sizes: new Map(), chars: 0, boldChars: 0, mathChars: 0, ommlCount: 0 })
 
 interface Field {
   instr: string
@@ -415,7 +419,19 @@ class DocxReader {
       } else {
         const content = finishInlines(s.inl, true)
         const isMath = col.mathChars > 0 && col.mathChars === col.chars && segs.length === 1
-        this.blocks.push({ id: this.nextId(), content, clues: { shape: isMath ? 'equation' : 'paragraph', ...clues }, ...(isMath ? { math: {} } : {}) })
+        this.blocks.push({
+          id: this.nextId(),
+          content,
+          clues: { shape: isMath ? 'equation' : 'paragraph', ...clues },
+          ...(isMath
+            ? {
+                math: {
+                  ...(col.ommlMathml ? { mathml: col.ommlMathml } : {}),
+                  ...(col.ommlXml ? { omml: col.ommlXml } : {}),
+                },
+              }
+            : {}),
+        })
       }
     }
     this.flushNotes(col.notes)
@@ -485,7 +501,7 @@ class DocxReader {
     const breakBefore = this.pendingBreak
     this.pendingBreak = false
     const trs = rowsOf(tbl)
-    const stats: { chars: number; mathChars: number }[] = []
+    const stats: { chars: number; mathChars: number; ommlCount?: number; ommlMathml?: string; ommlXml?: string }[] = []
     let lines = false
     let r = 0
     for (const tr of trs) {
@@ -498,7 +514,7 @@ class DocxReader {
         const tcPr = kid(tc, 'w:tcPr')
         const span = Number(kid(tcPr, 'w:gridSpan')?.attrs['w:val'] ?? 1) || 1
         const vm = kid(tcPr, 'w:vMerge')
-        const st = { chars: 0, mathChars: 0 }
+        const st: { chars: number; mathChars: number; ommlCount?: number; ommlMathml?: string; ommlXml?: string } = { chars: 0, mathChars: 0 }
         const content = this.cellContent(tc, notes, boxes, `${at} 第 ${r + 1} 行第 ${row.length + 1} 格`, st)
         const tcLines = kid(tcPr, 'w:tcBorders')
         if (tcLines && bordersVisible(tcLines)) lines = true
@@ -533,7 +549,10 @@ class DocxReader {
         id: this.nextId(),
         content: finishInlines([...eq.math, ...(eq.label ? [{ t: 'text' as const, text: `\t${eq.label}` }] : [])], true),
         clues: defined({ shape: 'equation' as const, at, pageBreak: breakBefore || undefined, ...this.boxClue() }),
-        math: {},
+        math: {
+          ...(eq.mathml ? { mathml: eq.mathml } : {}),
+          ...(eq.omml ? { omml: eq.omml } : {}),
+        },
       })
       this.flushNotes(notes)
       this.readBoxes(boxes)
@@ -555,7 +574,7 @@ class DocxReader {
    * （单元格没有 clues，编号只能进文字）。文本框收进 boxes（排在表的后面）；图片读成行内的图片（导出到 images 目录，
    * 同正文里的图）；Word 画的图形读不进来，逐处记下。
    */
-  private cellContent(tc: XEl, notes: string[], boxes: XEl[], where: string, stats?: { chars: number; mathChars: number }): Inline[] {
+  private cellContent(tc: XEl, notes: string[], boxes: XEl[], where: string, stats?: { chars: number; mathChars: number; ommlCount?: number; ommlMathml?: string; ommlXml?: string }): Inline[] {
     const out: Inline[] = []
     const walk = (el: XEl) => {
       for (const c of kids(el)) {
@@ -569,6 +588,11 @@ class DocxReader {
           if (stats) {
             stats.chars += col.chars
             stats.mathChars += col.mathChars
+            stats.ommlCount = (stats.ommlCount ?? 0) + col.ommlCount
+            if (stats.ommlCount === 1 && col.ommlMathml) stats.ommlMathml = col.ommlMathml
+            else delete stats.ommlMathml
+            if (stats.ommlCount === 1 && col.ommlXml) stats.ommlXml = col.ommlXml
+            else delete stats.ommlXml
           }
           for (const what of col.shapes) this.miss(`${at}，${where}`, `表格单元格里${what.replace(/^有/, '有')}`)
           boxes.push(...col.boxes)
@@ -628,10 +652,28 @@ class DocxReader {
         case 'm:oMathPara':
         case 'm:oMath':
           if (this.visible()) {
-            const t = descendants(c, 'm:t')
-              .map((x) => allText(x))
-              .join('')
-            addText(col, t, {}, true)
+            const parsed = parseOmml(c)
+            for (const x of parsed.inlines) {
+              if (x.t === 'text') {
+                addText(
+                  col,
+                  x.text,
+                  {
+                    ...(x.b ? { b: true } : {}),
+                    ...(x.i ? { i: true } : {}),
+                    ...(x.sup ? { va: 'superscript' } : x.sub ? { va: 'subscript' } : {}),
+                  },
+                  true,
+                )
+              } else {
+                pushInline(col, x)
+              }
+            }
+            col.ommlCount++
+            if (col.ommlCount === 1 && parsed.mathml) col.ommlMathml = parsed.mathml
+            else delete col.ommlMathml
+            if (col.ommlCount === 1 && parsed.omml) col.ommlXml = parsed.omml
+            else delete col.ommlXml
           }
           break
         case 'mc:AlternateContent': {
@@ -844,7 +886,10 @@ function outside(el: XEl, name: string, out: XEl[] = []): XEl[] {
 }
 
 /** 一行两三格里：恰好一格全是公式（OMML），别的格是公式编号或空着。返回公式的片段和编号。 */
-function equationCells(row: readonly RawCell[], stats: readonly { chars: number; mathChars: number }[]): { math: Inline[]; label?: string } | undefined {
+function equationCells(
+  row: readonly RawCell[],
+  stats: readonly { chars: number; mathChars: number; ommlMathml?: string; ommlXml?: string }[],
+): { math: Inline[]; label?: string; mathml?: string; omml?: string } | undefined {
   if (row.length < 2 || row.length > 3 || stats.length !== row.length) return undefined
   const isMath = (k: number) => stats[k]!.mathChars > 0 && stats[k]!.mathChars === stats[k]!.chars
   const mathAt = row.map((_, k) => k).filter(isMath)
@@ -858,7 +903,9 @@ function equationCells(row: readonly RawCell[], stats: readonly { chars: number;
     if (label !== undefined || !EQ_NUMBER.test(t)) return undefined
     label = t
   }
-  return { math: row[mathAt[0]!]!.content.filter((x) => x.t !== 'br'), ...(label ? { label } : {}) }
+  const mathml = stats[mathAt[0]!]!.ommlMathml
+  const omml = stats[mathAt[0]!]!.ommlXml
+  return { math: row[mathAt[0]!]!.content.filter((x) => x.t !== 'br'), ...(label ? { label } : {}), ...(mathml ? { mathml } : {}), ...(omml ? { omml } : {}) }
 }
 
 /** 一组框线（w:tblBorders、w:tcBorders）里有没有看得见的线。 */

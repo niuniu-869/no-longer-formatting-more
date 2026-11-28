@@ -9,7 +9,7 @@ import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import { groupItems, partName } from '../groups.ts'
 import { pageEntries, type Spot } from '../locate.ts'
 import {
-  type Ask, type CheckResult, type CoverField, type CoverState, type FormatItem, type HonestReviewItem, type LeftOutBlock, type MissedNote, MODE_LABELS, type Mode, type Output, type ReviewNote, type Round, type SessionState, type Slip,
+  type Ask, type CheckResult, type CoverField, type CoverState, type FormatItem, type HonestReviewItem, type LeftOutBlock, type MissedNote, MODE_LABELS, type Mode, type Output, type QuickFixState, type ReviewNote, type Round, type SessionState, type Slip,
 } from '../shared.ts'
 import { EDITABLE_PROPS, presetsForProp } from '../useredit.ts'
 import { dismissSubagentPopovers, syncPanelRootTopOffset, triggerHostNewSession, triggerHostOpenSettings } from './host.ts'
@@ -28,6 +28,11 @@ export interface WorkbenchActions {
   answer(ask: string, option: string | null): void
   /** 存改过的封面栏目值，再请排版员重排；返回替你在对话里说了没有。 */
   cover?(values: Record<string, string>, labels: string[]): Promise<boolean>
+  /** 存补录的缺失提交项或非正式表情清理指令，再请排版员重排。 */
+  quickFix?(
+    patch: { titleEn?: string; abstractEn?: string; keywordsEn?: string; keywordsZh?: string; stripEmoji?: boolean },
+    labels: string[],
+  ): Promise<boolean>
   /** 面板上点改一条格式项；rebuildAfter 为 true 时同时通知排版员按新格式重排。 */
   editFormat?(
     edit: { id: string; partLabel: string; prop: string; value: string },
@@ -690,6 +695,7 @@ function AfterBuild({ c }: { c: ViewContext }) {
       {missed.length > 0 && <Missed list={missed} />}
       {review.length > 0 && <Review list={review} c={c} />}
       {state.cover && state.output && <Cover cover={state.cover} c={c} />}
+      {state.mode !== 'check' && state.quickFix && state.output && <QuickFixPanel quickFix={state.quickFix} c={c} />}
       {left.length > 0 && <LeftOut list={left} />}
     </>
   )
@@ -827,6 +833,181 @@ function Cover({ cover, c }: { cover: CoverState; c: ViewContext }) {
             {changed.length ? `按新的封面重排（改了${changed.length}栏）` : '按新的封面重排'}
           </button>
           {changed.length > 0 && <button type="button" className={cx(css.btn, css.ghost)} onClick={() => setDraft({})}>不改了</button>}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function QuickFixPanel({ quickFix, c }: { quickFix: QuickFixState; c: ViewContext }) {
+  const id = useId()
+  const [titleEn, setTitleEn] = useState(quickFix.titleEn ?? '')
+  const [abstractEn, setAbstractEn] = useState(quickFix.abstractEn ?? '')
+  const [keywordsEn, setKeywordsEn] = useState(quickFix.keywordsEn ?? '')
+  const [keywordsZh, setKeywordsZh] = useState(quickFix.keywordsZh?.suggested ?? quickFix.keywordsZh?.current ?? '')
+  const [stripEmoji, setStripEmoji] = useState(Boolean(quickFix.emoji?.cleaned))
+  const [busy, setBusy] = useState(false)
+  const [sent, setSent] = useState<'auto' | 'manual'>()
+
+  useEffect(() => {
+    setTitleEn(quickFix.titleEn ?? '')
+    setAbstractEn(quickFix.abstractEn ?? '')
+    setKeywordsEn(quickFix.keywordsEn ?? '')
+    setKeywordsZh(quickFix.keywordsZh?.suggested ?? quickFix.keywordsZh?.current ?? '')
+    setStripEmoji(Boolean(quickFix.emoji?.cleaned))
+  }, [quickFix])
+  useEffect(() => setSent(undefined), [c.state.output?.pdf])
+
+  const showTitleEn = Boolean(quickFix.missingTitleEn || quickFix.titleEn)
+  const showAbstractEn = Boolean(quickFix.missingAbstractEn || quickFix.abstractEn)
+  const showKeywordsZh = Boolean(quickFix.keywordsZh)
+  const showEmoji = Boolean(quickFix.emoji && (quickFix.emoji.count > 0 || quickFix.emoji.cleaned))
+  if (!showTitleEn && !showAbstractEn && !showKeywordsZh && !showEmoji) return null
+
+  const patch: { titleEn?: string; abstractEn?: string; keywordsEn?: string; keywordsZh?: string; stripEmoji?: boolean } = {}
+  const labels: string[] = []
+  if (showTitleEn && titleEn.trim() && titleEn.trim() !== (quickFix.titleEn ?? '').trim()) {
+    patch.titleEn = titleEn.trim()
+    labels.push('英文题目')
+  }
+  if (showAbstractEn && abstractEn.trim() && abstractEn.trim() !== (quickFix.abstractEn ?? '').trim()) {
+    patch.abstractEn = abstractEn.trim()
+    labels.push('英文摘要')
+  }
+  if (showAbstractEn && keywordsEn.trim() && keywordsEn.trim() !== (quickFix.keywordsEn ?? '').trim()) {
+    patch.keywordsEn = keywordsEn.trim()
+    labels.push('英文关键词')
+  }
+  if (showKeywordsZh && keywordsZh.trim() && keywordsZh.trim() !== quickFix.keywordsZh!.current.trim()) {
+    patch.keywordsZh = keywordsZh.trim()
+    labels.push('中文关键词精简')
+  }
+  if (showEmoji && stripEmoji && !quickFix.emoji?.cleaned) {
+    patch.stripEmoji = true
+    labels.push('清理非正式表情符号')
+  }
+
+  const missingCount =
+    (quickFix.missingTitleEn ? 1 : 0) +
+    (quickFix.missingAbstractEn ? 1 : 0) +
+    (quickFix.keywordsZh ? 1 : 0) +
+    (quickFix.emoji && quickFix.emoji.count > 0 && !quickFix.emoji.cleaned ? 1 : 0)
+
+  const submit = async () => {
+    if (!c.actions.quickFix || !labels.length) return
+    setBusy(true)
+    const ok = await c.actions.quickFix(patch, labels)
+    setBusy(false)
+    setSent(ok ? 'auto' : 'manual')
+  }
+
+  return (
+    <div className={cx(css.item, missingCount > 0 && css.wait)} data-nlfm-quickfix="">
+      <div className={css.tags}>
+        <span className={cx(css.tag, missingCount > 0 ? css.wait : css.ok)}>{missingCount > 0 ? '可补录' : '已处理'}</span>
+        {missingCount > 0 && <span className={css.tag}>{missingCount}项待确认</span>}
+      </div>
+      <h3>交稿前顺手补齐与清理</h3>
+      <p>下面几项不拦着导出，也可以直接在这里补全或勾选清理后一键重排；自己的文章交稿前顺手核对一遍更踏实。</p>
+      <div className={css.fields}>
+        {showTitleEn && (
+          <div className={css.field}>
+            <label htmlFor={`${id}-titleEn`}>英文题目</label>
+            <div>
+              <input
+                id={`${id}-titleEn`}
+                type="text"
+                value={titleEn}
+                placeholder="补充论文英文题目（同步填入英文题名页与封面）"
+                data-nlfm-quickfix-field="titleEn"
+                onChange={(e) => setTitleEn(e.target.value)}
+              />
+            </div>
+          </div>
+        )}
+        {showAbstractEn && (
+          <>
+            <div className={css.field}>
+              <label htmlFor={`${id}-abstractEn`}>英文摘要</label>
+              <div>
+                <textarea
+                  id={`${id}-abstractEn`}
+                  rows={3}
+                  value={abstractEn}
+                  placeholder="粘贴英文摘要正文（按换行分段，自动按规范排进ABSTRACT页）"
+                  data-nlfm-quickfix-field="abstractEn"
+                  onChange={(e) => setAbstractEn(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className={css.field}>
+              <label htmlFor={`${id}-keywordsEn`}>英文关键词</label>
+              <div>
+                <input
+                  id={`${id}-keywordsEn`}
+                  type="text"
+                  value={keywordsEn}
+                  placeholder="如：Large Language Models; Empirical Analysis（可选）"
+                  data-nlfm-quickfix-field="keywordsEn"
+                  onChange={(e) => setKeywordsEn(e.target.value)}
+                />
+              </div>
+            </div>
+          </>
+        )}
+        {showKeywordsZh && quickFix.keywordsZh && (
+          <div className={css.field}>
+            <label htmlFor={`${id}-keywordsZh`}>中文关键词</label>
+            <div>
+              <input
+                id={`${id}-keywordsZh`}
+                type="text"
+                value={keywordsZh}
+                data-nlfm-quickfix-field="keywordsZh"
+                onChange={(e) => setKeywordsZh(e.target.value)}
+              />
+              <small className={css.fieldNote}>
+                原稿有{quickFix.keywordsZh.count}个关键词（规范上限{quickFix.keywordsZh.max}个），已给出精简建议，可直接编辑确认。
+              </small>
+            </div>
+          </div>
+        )}
+        {showEmoji && quickFix.emoji && (
+          <div className={css.field}>
+            <label htmlFor={`${id}-emoji`}>非正式符号</label>
+            <div>
+              <label className={css.matToggle}>
+                <input
+                  id={`${id}-emoji`}
+                  type="checkbox"
+                  checked={stripEmoji}
+                  disabled={Boolean(quickFix.emoji.cleaned)}
+                  data-nlfm-quickfix-field="stripEmoji"
+                  onChange={(e) => setStripEmoji(e.target.checked)}
+                />
+                {quickFix.emoji.cleaned
+                  ? '已勾选清理正文与表格中的非正式表情符号'
+                  : `一键清理正文与表格中残留的${quickFix.emoji.count}处表情符号（${quickFix.emoji.symbols.join('')}）`}
+              </label>
+            </div>
+          </div>
+        )}
+      </div>
+      {sent ? (
+        <p className={css.chosen} data-nlfm-quickfix-sent={sent}>
+          {sent === 'auto' ? '已保存，正在请排版员按更新后的文稿重排。' : '已保存，请在对话里跟排版员说一声“按补录后的内容重排”。'}
+        </p>
+      ) : (
+        <div className={css.acts}>
+          <button
+            type="button"
+            className={cx(css.btn, css.primary)}
+            disabled={!labels.length || busy || !c.actions.quickFix}
+            data-nlfm-quickfix-send=""
+            onClick={() => void submit()}
+          >
+            {labels.length ? `保存补录并重排（${labels.length}项）` : '保存补录并重排'}
+          </button>
         </div>
       )}
     </div>
@@ -1038,7 +1219,7 @@ export function Row({
   const tag = sourceTag(item)
   const st = r?.status ?? 'unmeasured'
   const failNote = st === 'fail' ? [whereText(r?.where), humanizeCheckWhy(r?.why)].filter(Boolean).join('：') : ''
-  const presets = editing ? presetsForProp(item.prop) : []
+  const presets = editing ? presetsForProp(item.prop, item.part) : []
 
   const submitEdit = async (val: string, rebuild: boolean) => {
     if (!onEdit) return
