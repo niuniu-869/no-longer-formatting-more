@@ -368,6 +368,13 @@
   font-variant-numeric: tabular-nums;
 }
 
+.foldedHint {
+  margin: 6px 0 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 /* 一步步来的步骤条 */
 .steps {
   display: flex;
@@ -1150,8 +1157,48 @@ button.row:hover {
 }
 
 .matToggle input {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
   margin: 0;
+  padding: 0;
   accent-color: var(--nlfm-blue);
+}
+
+.pdfFallback {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 360px;
+  background: var(--dsw-alias-bg-base, #fff);
+  color: var(--dsw-alias-label-primary, #17211f);
+}
+
+.pdfFallbackBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l3, #d8dfdc);
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #56645f);
+}
+
+.pdfFallbackActs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pdfFallbackFrame {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 320px;
+  border: 0;
+  background: #fff;
 }
 
 .sheetScroll {
@@ -1587,13 +1634,33 @@ button.row:hover {
   display: contents;
 }
 
-.field label {
+.field > label:not(.matToggle) {
   padding-top: 5px;
   color: var(--dsw-alias-label-secondary);
   max-width: 9em;
 }
 
-.field input,
+.field .matToggle {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-left: 0;
+  max-width: 100%;
+  padding-top: 4px;
+  color: var(--dsw-alias-label-primary);
+  white-space: normal;
+  line-height: 1.5;
+}
+
+.field .matToggle input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  margin: 3px 0 0;
+  padding: 0;
+}
+
+.field input:not([type="checkbox"]):not([type="radio"]),
 .field textarea {
   display: block;
   width: 100%;
@@ -1608,12 +1675,12 @@ button.row:hover {
   resize: vertical;
 }
 
-.field input::placeholder,
+.field input:not([type="checkbox"]):not([type="radio"])::placeholder,
 .field textarea::placeholder {
   color: var(--dsw-alias-label-tertiary);
 }
 
-.field input:focus,
+.field input:not([type="checkbox"]):not([type="radio"]):focus,
 .field textarea:focus {
   outline: 2px solid color-mix(in srgb, var(--nlfm-blue) 45%, transparent);
   outline-offset: 0;
@@ -1726,6 +1793,12 @@ button.row:hover {
 :global(body[data-nlfm-active="1"]:not([data-nlfm-subagent-open="1"]) > div:not(#root):has([role="tree"])) {
   display: none !important;
   pointer-events: none !important;
+}
+
+/* 用户主动点开子智能体抽屉时，将 portal 浮层抬至右侧面板（z-index: 110）之上，确保不被遮挡 */
+:global(body[data-nlfm-active="1"][data-nlfm-subagent-open="1"] > div:not(#root):has([role="tree"])),
+:global(body[data-nlfm-active="1"][data-nlfm-subagent-open="1"] > div:not(#root):has([role="dialog"])) {
+  z-index: 300 !important;
 }
 
 /* 对话交付物卡片辅助说明字号保护（不低于12px） */
@@ -1868,7 +1941,7 @@ button.row:hover {
     max-width: 100vw;
     height: 100dvh;
     max-height: 100dvh;
-    z-index: 260;
+    z-index: 60;
   }
   :global([class*="_panel"][data-sidebar-right-open]:has([data-nlfm-panel])) {
     position: fixed !important;
@@ -1877,7 +1950,7 @@ button.row:hover {
     max-width: 100vw !important;
     height: 100dvh !important;
     max-height: 100dvh !important;
-    z-index: 260 !important;
+    z-index: 60 !important;
     pointer-events: auto !important;
   }
   :global([class*="_panel"][data-sidebar-right-open]:has([data-nlfm-panel]) [data-dockkit-host="dock"]) {
@@ -1899,7 +1972,7 @@ button.row:hover {
   :global(body[data-nlfm-active="1"] [class*="_frame"]:not([data-sidebar-collapsed]) > [class*="_sidebarCol"]),
   :global([class*="_frame"]:not([data-sidebar-collapsed]):has([data-nlfm-intake]) > [class*="_sidebarCol"]) {
     position: relative;
-    z-index: 45;
+    z-index: 75;
     width: 280px;
     overflow: visible;
     box-shadow: 8px 0 24px rgba(0, 0, 0, 0.16);
@@ -1963,7 +2036,7 @@ button.row:hover {
     grid-template-columns: minmax(0, 1fr);
     gap: 4px;
   }
-  .field label {
+  .field > label:not(.matToggle) {
     max-width: none;
     padding-top: 4px;
     font-weight: 600;

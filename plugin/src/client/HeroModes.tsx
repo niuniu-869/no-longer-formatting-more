@@ -9,8 +9,8 @@ import { MODE_LABELS, MODES, type Mode, modeOfPreset, PRESET_IDS, type ProgressE
 import { receive } from '../state.ts'
 import css from './Hero.module.css'
 import {
-  type AgentPresetsRemote, type FileUploadLike, readDomTurnErrorText, type SessionSnapshotLike,
-  type SessionsLike, type SidebarRight, triggerHostOpenSettings, type UseSessions,
+  type AgentPresetsRemote, AUTO_OPEN_MIN_WIDTH, type FileUploadLike, markSessionAutoOpen, openPanelTab, readDomTurnErrorText,
+  scheduleAutoOpenPanel, type SessionSnapshotLike, type SessionsLike, type SidebarRight, triggerHostOpenSettings, type UseSessions,
 } from './host.ts'
 import { IntakeDock } from './Intake.tsx'
 import { sayToSession } from './Panel.tsx'
@@ -32,8 +32,6 @@ export const MODE_WHO: Record<Mode, string> = {
 
 /** 右侧面板的 tab 类型（client/index.ts 注册）。 */
 export const PANEL_KIND = 'nlfm-panel'
-/** 窗口够宽才自动打开右侧面板；窄屏上右栏会盖住整个对话，改由顶栏显眼按钮打开。 */
-const AUTO_OPEN_MIN_WIDTH = 1024
 
 interface DoorsProps {
   sessionId?: string
@@ -69,11 +67,7 @@ export function createModeDoors(
       if (blank) sawBlank.current = true
       else if (sawBlank.current && session?.promptAttempted && current && window.innerWidth >= AUTO_OPEN_MIN_WIDTH) {
         sawBlank.current = false
-        try {
-          sidebar()?.openTab(PANEL_KIND)
-        } catch {
-          // 会话还没上屏时宿主会拒绝，用户可以自己从顶栏或右栏打开
-        }
+        openPanelTab(sidebar(), PANEL_KIND)
       }
     }, [blank, session?.promptAttempted, current])
 
@@ -125,6 +119,10 @@ export function createModeDoors(
             ensurePreset={async (m) => {
               const svc = remote()
               if (svc) await svc.select(sessionId, PRESET_IDS[m]).catch(() => undefined)
+            }}
+            onStarted={() => {
+              markSessionAutoOpen(sessionId)
+              scheduleAutoOpenPanel(sidebar, PANEL_KIND)
             }}
           />
         )}

@@ -483,11 +483,102 @@ export function formatPreflightFailureMessage(
  *    而 `deepseek-account` 已登录可用，则自动切换至 `deepseek-account` 并实测放行；
  * 2. 对最终选定路由做真实 1-token 流式连通性验证，不可用则返回 `ok: false` 供前端当场拦截。
  */
+/**
+ * 检测当前会话的沙箱策略与 PTC 工作流运行时 / 本地沙箱是否兼容：
+ * 1. 当 ptcRuntime.sandboxMode === undefined 时，dsh-workflow-ptc 仅允许 danger-full-access；
+ * 2. 在 Windows 等启用本地 ACL 沙箱（dsh-sandbox-local / windows-acl）的环境，非完全权限下实际预试
+ *    `sandbox.confine()`，若工作区 ACL 写入失败（如 Win32 5 SetNamedSecurityInfoW / SANDBOX_PREPARATION_FAILED），
+ *    在点击「开始排」的毫秒级当场拦截并提示用户切换到「完全权限」，避免进入工作流后所有子代理全军覆没。
+ */
+export async function checkWorkflowSandboxCompatibility(
+  ctx: Context,
+  sessionId: string | undefined,
+): Promise<ModelPreflightResult | undefined> {
+  const runtime = getOptionalService<{ sandboxMode?: string }>(ctx, 'ptcRuntime')
+  const policySvc = getOptionalService<{
+    resolve?: (req?: { session?: unknown }) => { mode?: string; workspaceRoot?: string; sessionId?: string } | undefined
+  }>(ctx, 'sandboxPolicy')
+  if (!policySvc?.resolve) return undefined
+  const sessionsSvc = getOptionalService<{ get?: (id: string) => unknown }>(ctx, 'sessions')
+  const sessionObj = sessionId ? sessionsSvc?.get?.(sessionId) : undefined
+  let resolved: { mode?: string; workspaceRoot?: string; sessionId?: string } | undefined
+  try {
+    resolved = policySvc.resolve(sessionObj ? { session: sessionObj } : undefined)
+  } catch {
+    resolved = undefined
+  }
+  let mode = resolved?.mode
+  let workspaceRoot = resolved?.workspaceRoot
+  // 空白会话尚未挂进内存 sessions Map 时，兜底从 sessionQuery 读取最新 sandbox/mode 事件与工作区 cwd
+  if (!sessionObj && sessionId) {
+    const query = getOptionalService<{
+      readSession?: (id: string) => Promise<{ session?: { cwd?: string }; events?: readonly unknown[] }>
+    }>(ctx, 'sessionQuery')
+    if (query?.readSession) {
+      const loaded = await query.readSession(sessionId).catch(() => undefined)
+      if (loaded?.session?.cwd) workspaceRoot = loaded.session.cwd
+      if (loaded?.events?.length) {
+        for (let i = loaded.events.length - 1; i >= 0; i -= 1) {
+          const ev = loaded.events[i] as { type?: string; data?: { mode?: unknown } }
+          if (ev?.type === 'sandbox/mode' && typeof ev.data?.mode === 'string') {
+            mode = ev.data.mode
+            break
+          }
+        }
+      }
+    }
+  }
+  if (!mode || mode === 'danger-full-access') return undefined
+  const modeLabel = mode === 'workspace-write' ? '工作区内修改（workspace-write）' : mode === 'read-only' ? '仅可查看（read-only）' : mode
+  if (runtime && runtime.sandboxMode === undefined) {
+    return {
+      ok: false,
+      code: 'WORKFLOW_SANDBOX_UNSUPPORTED',
+      sandboxMode: mode,
+      workflowBlocked: true,
+      error: `当前权限模式为「${modeLabel}」，当前工作流运行时无法在该模式下启动排版子代理。请先在左下角权限图标处切换到「完全权限」，再点开始。`,
+    }
+  }
+  const sandboxSvc = getOptionalService<{
+    confine?: (
+      argv: readonly string[],
+      policy: { mode: string; workspaceRoot: string; sessionId?: string },
+      signal?: AbortSignal,
+    ) => Promise<unknown>
+  }>(ctx, 'sandbox')
+  if (sandboxSvc?.confine && workspaceRoot) {
+    try {
+      const probePolicy: { mode: string; workspaceRoot: string; sessionId?: string } = {
+        ...resolved,
+        mode,
+        workspaceRoot,
+        ...(resolved?.sessionId ?? sessionId ? { sessionId: resolved?.sessionId ?? sessionId } : {}),
+      }
+      await sandboxSvc.confine([process.execPath, '-e', '0'], probePolicy, AbortSignal.timeout(5_000))
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      const shortDetail = detail.length > 120 ? `${detail.slice(0, 120)}…` : detail
+      return {
+        ok: false,
+        code: 'WORKFLOW_SANDBOX_UNSUPPORTED',
+        sandboxMode: mode,
+        workflowBlocked: true,
+        error: `当前权限模式为「${modeLabel}」，但本机无法为工作区启用隔离沙箱（${shortDetail}），排版子代理将无法启动。请先在左下角权限图标处切换到「完全权限」，再点开始。`,
+      }
+    }
+  }
+  return undefined
+}
+
 export async function preflightSessionModel(
   ctx: Context,
   sessionId: string | undefined,
-  opts: { adoptRoute?: { provider: string; model: string }; timeoutMs?: number } = {},
+  opts: { adoptRoute?: { provider: string; model: string }; timeoutMs?: number; skipSandboxCheck?: boolean } = {},
 ): Promise<ModelPreflightResult> {
+  if (!opts.skipSandboxCheck) {
+    const sandboxBlock = await checkWorkflowSandboxCompatibility(ctx, sessionId)
+    if (sandboxBlock) return sandboxBlock
+  }
   const llm = getOptionalService<unknown>(ctx, 'llm')
   const controller = getOptionalService<unknown>(ctx, 'sessionController')
   if (!llm && !controller) {
@@ -632,39 +723,53 @@ export async function preflightSessionModel(
 }
 
 /**
+ * 在 `agent/created`（step preparation 之前）检查是否需要把失效的默认 `deepseek-official` 对齐到已登录的 `deepseek-account`；
+ * 返回目标路由（无需切换返回 undefined）。避免在 DSH 0.2.2+ 的 `agent/request` 中修改 provider/model 触发契约报错。
+ */
+export async function resolveAlignedRouteIfDefaultOfficialBroken(
+  ctx: Context,
+  agent: unknown,
+  cur: { provider?: string; model?: string; reasoningEffort?: string },
+): Promise<ModelRouteSelection | undefined> {
+  if (cur.provider !== 'deepseek-official' || !cur.model) return undefined
+  const sessionObj = (agent as { session?: { id?: string } } | undefined)?.session
+  const { explicit } = inspectSessionModelSelection(ctx, sessionObj?.id, sessionObj)
+  if (explicit) return undefined
+  try {
+    const catalog = await loadProviderCatalog(ctx, { useCache: true })
+    const officialGroup = catalog.groups.find((g) => g.id === 'deepseek-official' && g.models.length > 0)
+    if (officialGroup) return undefined
+    const accountGroup = catalog.groups.find((g) => g.id === 'deepseek-account' && g.models.length > 0)
+    if (!accountGroup) return undefined
+    const sibling = matchSiblingModel(accountGroup, cur.model, cur.reasoningEffort)
+    if (!sibling) return undefined
+    const defaultModelSvc = getOptionalService<{ saveSelection?: (next: ModelRouteSelection) => Promise<void> }>(ctx, 'agentDefaultModel')
+    void defaultModelSvc?.saveSelection?.(sibling)?.catch(() => undefined)
+    return sibling
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * 兜底：若用户未走插件按钮、直接在对话输入框发消息，且当前会话未显式指定 `deepseek-official`、
- * 但 profile 默认 `deepseek-official` 在目录层已不可用而 `deepseek-account` 可用，则在 `agent/request` 自动切到账号路由。
+ * 但 profile 默认 `deepseek-official` 在目录层已不可用而 `deepseek-account` 可用，则在旧版 DSH 的 `agent/request` 自动切到账号路由。
  */
 export async function alignAgentRequestIfDefaultOfficialBroken<T extends { provider?: string; model?: string; reasoningEffort?: unknown }>(
   ctx: Context,
   agent: unknown,
   req: T,
 ): Promise<T> {
-  if (req.provider !== 'deepseek-official' || !req.model) return req
-  const sessionObj = (agent as { session?: { id?: string } } | undefined)?.session
-  const { explicit } = inspectSessionModelSelection(ctx, sessionObj?.id, sessionObj)
-  if (explicit) return req
-  try {
-    const catalog = await loadProviderCatalog(ctx, { useCache: true })
-    const officialGroup = catalog.groups.find((g) => g.id === 'deepseek-official' && g.models.length > 0)
-    if (officialGroup) return req
-    const accountGroup = catalog.groups.find((g) => g.id === 'deepseek-account' && g.models.length > 0)
-    if (!accountGroup) return req
-    const sibling = matchSiblingModel(
-      accountGroup,
-      req.model,
-      typeof req.reasoningEffort === 'string' ? req.reasoningEffort : undefined,
-    )
-    if (!sibling) return req
-    const defaultModelSvc = getOptionalService<{ saveSelection?: (next: ModelRouteSelection) => Promise<void> }>(ctx, 'agentDefaultModel')
-    void defaultModelSvc?.saveSelection?.(sibling)?.catch(() => undefined)
-    return {
-      ...req,
-      provider: sibling.provider,
-      model: sibling.model,
-      ...(sibling.reasoningEffort ? { reasoningEffort: sibling.reasoningEffort as T['reasoningEffort'] } : {}),
-    }
-  } catch {
-    return req
+  const sibling = await resolveAlignedRouteIfDefaultOfficialBroken(ctx, agent, {
+    ...(req.provider ? { provider: req.provider } : {}),
+    ...(req.model ? { model: req.model } : {}),
+    ...(typeof req.reasoningEffort === 'string' ? { reasoningEffort: req.reasoningEffort } : {}),
+  })
+  if (!sibling) return req
+  return {
+    ...req,
+    provider: sibling.provider,
+    model: sibling.model,
+    ...(sibling.reasoningEffort ? { reasoningEffort: sibling.reasoningEffort as T['reasoningEffort'] } : {}),
   }
 }

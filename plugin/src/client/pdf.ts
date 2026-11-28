@@ -18,13 +18,51 @@ export const downloadIndexUrl = (sessionId: string, index: number): string =>
   api(`download?session=${encodeURIComponent(sessionId)}&index=${index}`)
 
 const docs = new Map<string, Promise<PDFDocumentProxy>>()
+let workerBlobPromise: Promise<string> | undefined
+
+/**
+ * 预取 /api/nlfm/pdf-worker.mjs 为同源 Blob URL，绕开嵌套/代理子路径下 module worker 动态 import 失败的问题。
+ * 若运行在无 Blob/createObjectURL 的测试环境或预取失败，则平滑退回直接路径。
+ */
+async function ensureWorkerBlobUrl(): Promise<string> {
+  const direct = api('pdf-worker.mjs')
+  if (
+    typeof fetch !== 'function' ||
+    typeof Blob === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return direct
+  }
+  if (!workerBlobPromise) {
+    workerBlobPromise = fetch(direct, { credentials: 'same-origin' })
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`)
+        const code = await r.text()
+        if (!code || code.trimStart().startsWith('<')) throw new Error('pdf-worker returned non-js payload')
+        return URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
+      })
+      .catch(() => {
+        workerBlobPromise = undefined
+        return direct
+      })
+  }
+  return workerBlobPromise
+}
+
+/** 清除缓存的 PDF 文档与 worker URL，便于预览失败后用户点「重试」。 */
+export function clearPdfCache(url?: string): void {
+  if (url) docs.delete(url)
+  else docs.clear()
+  workerBlobPromise = undefined
+}
 
 /** @param url - 相对 document.baseURI 的地址（会话状态里 output.pdf 的写法）。 */
 export function loadPdf(url: string): Promise<PDFDocumentProxy> {
   let doc = docs.get(url)
   if (!doc) {
-    doc = pdfjs().then((lib) => {
-      lib.GlobalWorkerOptions.workerSrc = api('pdf-worker.mjs')
+    doc = Promise.all([pdfjs(), ensureWorkerBlobUrl()]).then(([lib, workerSrc]) => {
+      lib.GlobalWorkerOptions.workerSrc = workerSrc
       return lib.getDocument({ url: new URL(url, document.baseURI).href }).promise
     })
     // 失败不缓存，下次打开重试

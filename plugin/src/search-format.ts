@@ -793,7 +793,13 @@ export async function resolveSearchedSpecForPrepare(
 function applySearchAskToState(w: Work, candidate: SearchedSpecCandidate): void {
   const cur = w.state.get()
   const ask = buildSearchedSpecAsk(candidate)
-  const others = cur.asks.filter((a) => a.id !== SEARCH_ASK_ID)
+  const others = cur.asks
+    .filter((a) => a.id !== SEARCH_ASK_ID)
+    .map((a) =>
+      candidate.supplement && a.id === SPEC_SUPPLEMENT_ASK_ID
+        ? { ...a, outcome: { status: 'succeeded' as const, message: '已搜到配套模板，请确认下方候选', at: Date.now() } }
+        : a,
+    )
   w.state.apply({
     op: 'set',
     fields: {
@@ -1086,11 +1092,28 @@ export async function searchFormatSpec(
   const raw = fan.results[0] as RawSearchOutput | null | undefined
 
   if (!raw || !raw.found || !raw.specMarkdown || raw.specMarkdown.trim().length < 40) {
-    const why = raw?.reason?.trim() || (fan.stopReason === 'timeout' ? '联网检索超时' : '未能从公开网页找到足够具体的官方格式条款')
+    const isSandboxBlocked = fan.stopReason === 'env_blocked' || /workflow runtime cannot enforce/i.test(fan.fatalError ?? fan.error ?? '')
+    const why = isSandboxBlocked
+      ? `当前权限模式不支持启动工作流子代理（${fan.fatalError ?? fan.error ?? '请切换到「完全权限」后重试'}）`
+      : raw?.reason?.trim() ||
+        (fan.fatalError ? `子代理执行受阻（${fan.fatalError}）` : fan.stopReason === 'timeout' ? '联网检索超时' : '未能从公开网页找到足够具体的官方格式条款')
+    // P2-3：将 spec-supplement 异步搜索动作回写为 failed，避免卡片留在绿色“已定”
+    if (options.supplement) {
+      const curAsk = w.state.get().asks.find((a) => a.id === SPEC_SUPPLEMENT_ASK_ID)
+      if (curAsk) {
+        const { chosen: _c, ...restAsk } = curAsk
+        w.state.apply({
+          op: 'ask',
+          ask: { ...restAsk, outcome: { status: 'failed', message: why, at: Date.now() } },
+        })
+      }
+    }
     return {
       found: false,
       awaitingConfirmation: false,
-      message: `没能自动搜到「${query}」的完整官方格式规范（${why}）。请让用户直接上传学校或期刊的格式规范文件（支持docx、doc、pdf、txt、md、html）或一篇已通过的范文。`,
+      message: isSandboxBlocked
+        ? `未能启动联网检索（${why}）。请先在左下角权限选择器切换为「完全权限」后重试，或直接上传配套格式文件。`
+        : `没能自动搜到「${query}」的完整官方格式规范（${why}）。请让用户直接上传学校或期刊的格式规范文件（支持docx、doc、pdf、txt、md、html）或一篇已通过的范文。`,
     }
   }
 
@@ -1099,6 +1122,16 @@ export async function searchFormatSpec(
     .map((s) => ({ title: (s.title || s.url).trim(), url: s.url.trim() }))
 
   if (!validSources.length) {
+    if (options.supplement) {
+      const curAsk = w.state.get().asks.find((a) => a.id === SPEC_SUPPLEMENT_ASK_ID)
+      if (curAsk) {
+        const { chosen: _c, ...restAsk } = curAsk
+        w.state.apply({
+          op: 'ask',
+          ask: { ...restAsk, outcome: { status: 'failed', message: '未取得可核查的官方来源链接，请重试或直接上传附件', at: Date.now() } },
+        })
+      }
+    }
     return {
       found: false,
       awaitingConfirmation: false,

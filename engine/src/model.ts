@@ -470,7 +470,13 @@ export function inlineText(content: readonly Inline[]): string {
  */
 export function normText(s: string): string {
   return [...s]
-    .filter((ch) => !/[\s ​-‍⁠　﻿]/u.test(ch))
+    .filter((ch) => {
+      if (/[\s\u00a0\u200b-\u200d\u2060\u3000\ufeff]/u.test(ch)) return false
+      const cp = ch.codePointAt(0)!
+      // Unicode 变体选择符（如 ⚠️ 中的 U+FE0F）在 Chromium/Skia 渲染单色符号字体（如 Segoe UI Symbol）时不会写入 PDF ToUnicode，核对文字时与零宽控制符同等忽略
+      if ((cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef)) return false
+      return true
+    })
     .map((ch) => {
       const cp = ch.codePointAt(0)!
       // 部分 CJK 字库（如 FandolSong）将列表圆点 U+2022（•）与间隔号 U+00B7（·）/U+30FB（・）映射到同一字形，
@@ -704,8 +710,20 @@ export function assemble(raw: readonly RawBlock[], labels: Readonly<Record<strin
 
     // 部分的边界
     const start = PART_START[r]
+    const isCoverEndingBody = (() => {
+      if (r !== 'body' || cur?.kind !== 'cover' || !cur.blocks.length) return false
+      if (b.clues.style === 'blockquote') return true
+      const rawText = inlineText(b.content).trim()
+      if (!rawText) return false
+      if (/^(?:学校编码|学校代码|单位代码|学号|分类号|密级|UDC|作者|姓名|指导教师|导师|专业|学科|学位|培养单位|学院|院系|研究方向|论文题目|题目|日期|提交日期|答辩日期)/i.test(rawText)) {
+        return false
+      }
+      const sentenceEnds = rawText.match(/[。！？]/g)?.length ?? 0
+      return sentenceEnds >= 2 && normText(rawText).length >= 30
+    })()
     if (start && !(r === 'heading1' && cur?.kind === 'appendix')) open(start, b.id)
     else if (r === 'cover' && cur?.kind !== 'cover') open('cover', b.id)
+    else if (isCoverEndingBody) open('front', b.id)
     // 目录条目不进封面、声明：前面没有认出目录标题时，从第一条开一个目录部分（标题由排版器按档案写）
     else if (r === 'toc-entry' && (!cur || cur.kind === 'cover' || cur.kind === 'front' || cur.kind === 'declaration')) open('toc', b.id)
     else if (!cur) open('front', b.id)

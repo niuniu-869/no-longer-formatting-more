@@ -275,6 +275,47 @@ interface SysFont {
   /** 彩色/Emoji 字体：只在单色矢量字体都没有这个字时兜底。 */
   emoji: boolean
 }
+/** 不可见格式/变体控制码点（变体选择符 U+FE00-U+FE0F、零宽连字符等）：不占可见字形，不应报缺字或排成“〓”。 */
+export function isInvisibleFormatCp(cp: number): boolean {
+  return (
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xe0100 && cp <= 0xe01ef) ||
+    cp === 0x200b ||
+    cp === 0x200c ||
+    cp === 0x200d ||
+    cp === 0xfeff
+  )
+}
+
+/** Windows 无 fc-list 时可安全用于 PDF 嵌入的单色矢量符号字体（排除彩色 seguiemj.ttf，缓存一次）。 */
+const WIN_FALLBACK_CANDIDATES: readonly { file: string; family: string }[] = [
+  { file: 'seguisym.ttf', family: 'Segoe UI Symbol' },
+  { file: 'cambria.ttc', family: 'Cambria' },
+  { file: 'simsunb.ttf', family: 'SimSun-ExtB' },
+]
+let winFallbackFontsCache: SysFont[] | undefined
+function winFallbackFonts(): SysFont[] {
+  if (winFallbackFontsCache !== undefined) return winFallbackFontsCache
+  if (process.platform !== 'win32') {
+    winFallbackFontsCache = []
+    return winFallbackFontsCache
+  }
+  const fontDir = path.join(process.env.WINDIR || 'C:\\Windows', 'Fonts')
+  const out: SysFont[] = []
+  for (const cand of WIN_FALLBACK_CANDIDATES) {
+    const full = path.join(fontDir, cand.file)
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).size > 0) {
+        out.push({ family: cand.family, file: full, plain: true, emoji: false })
+      }
+    } catch {
+      // 忽略不可读字体
+    }
+  }
+  winFallbackFontsCache = out
+  return out
+}
+
 const sysCache = new Map<number, SysFont[]>()
 function systemFontsWith(cp: number): SysFont[] {
   const hit = sysCache.get(cp)
@@ -296,12 +337,15 @@ function systemFontsWith(cp: number): SysFont[] {
   } catch {
     out = []
   }
+  if (!out.length && process.platform === 'win32') {
+    out = winFallbackFonts().filter((x) => fontCoverage(x.file)?.has(cp))
+  }
   sysCache.set(cp, out)
   return out
 }
 
 /** 选系统字体时先看这几个（字多、常见），其余按名字排。 */
-const PREFERRED = ['DejaVu Sans', 'DejaVu Serif', 'Noto Sans Symbols2', 'Noto Sans Symbols', 'Symbola', 'Noto Sans CJK SC']
+const PREFERRED = ['DejaVu Sans', 'DejaVu Serif', 'Noto Sans Symbols2', 'Noto Sans Symbols', 'Symbola', 'Segoe UI Symbol', 'Noto Sans CJK SC']
 
 /**
  * 排版前查缺字：文档里每个字（正文、表格、脚注、编号、封面栏目值），在档案各部位的字体和后备字体里有没有字形。
@@ -326,7 +370,7 @@ export function prepareGlyphs(doc: Doc, profile: Profile, fonts: FontTable, opts
   })
   const lacking = [...chars].filter((ch) => {
     const cp = ch.codePointAt(0)!
-    return cp >= 0x20 && !/\s/.test(ch) && !chains.every((c) => covered(cp, c))
+    return cp >= 0x20 && !/\s/.test(ch) && !isInvisibleFormatCp(cp) && !chains.every((c) => covered(cp, c))
   })
   const warnings: string[] = []
   if (!lacking.length) return { doc, fonts, holes: [], placeholder: PLACEHOLDERS[0]!, warnings }
@@ -377,7 +421,21 @@ export function prepareGlyphs(doc: Doc, profile: Profile, fonts: FontTable, opts
   for (const [k, v] of Object.entries(doc.meta ?? {}))
     if (typeof v === 'string') for (const ch of v) if (gone.has(ch)) holes.push({ id: `meta.${k}`, block: `meta.${k}`, char: ch, code: codeOf(ch), ...(fontOf.has(ch) ? { font: fontOf.get(ch)! } : {}) })
   const out = structuredClone(doc)
-  walkText(out, (s) => [...s].map((ch) => (gone.has(ch) ? placeholder : ch)).join(''))
+  walkText(out, (s) => {
+    const cps = [...s]
+    const next: string[] = []
+    for (let i = 0; i < cps.length; i++) {
+      const ch = cps[i]!
+      if (gone.has(ch)) {
+        next.push(placeholder)
+        // 若缺字后面紧跟变体选择符（如 ⚠️ = U+26A0 + U+FE0F），一并吸收，避免在占位符后留悬挂控制码
+        while (i + 1 < cps.length && isInvisibleFormatCp(cps[i + 1]!.codePointAt(0)!)) i++
+      } else {
+        next.push(ch)
+      }
+    }
+    return next.join('')
+  })
   const holeSummary =
     `有 ${holes.length} 处字所有字体里都没有（档案的字体、字体表、本机已装的字体），成品里排成“${placeholder}”：` +
     [...new Set(none)].map((ch) => `「${ch}」${codeOf(ch)}${fontOf.has(ch) ? `（原稿字体 ${fontOf.get(ch)}）` : ''}`).join('、')

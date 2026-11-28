@@ -2,7 +2,7 @@
  * 面板用到的纯函数：出处标记、规范说法拼装、数值格式、页面上的标签和量线、点一项定位到哪、Word检查与复核清单的人话转换。
  * 不碰 DOM，测试直接跑。
  */
-import { partName } from '../groups.ts'
+import { groupOf, partName } from '../groups.ts'
 import { formatPhrase, startText } from '../intake.ts'
 import { firstSpot, pageEntries, pairSpots, type Spot } from '../locate.ts'
 import type { Ask, CheckReport, CheckResult, FlowEntry, FormatItem, HonestReviewItem, Round, SessionState } from '../shared.ts'
@@ -21,20 +21,31 @@ const clauseShort = (clause: string): string => {
 /** 通用默认档案的理由里的程序名不给人看。 */
 const plainWhy = (why: string): string => why.replace(/generic-cn\s*(默认档案|档案)?/g, '通行做法').replace(/\s+/g, ' ').trim()
 
-/** 一份格式里各出处的条数，用规范的说法写：“规范写了的96项 · 规范没写、按通行做法补的246项”。 */
-export function sourceLegend(items: readonly FormatItem[]): string {
-  const n = { spec: 0, sample: 0, default: 0, user: 0 }
-  for (const it of items) n[it.source.kind] += 1
+/** 一份格式里各出处的条数，用规范的说法写：“规范写了的96项 · 规范没写、按通行做法补的246项”。当有未拆解部位时单独区分，绝不谎称“规范没写”。 */
+export function sourceLegend(items: readonly FormatItem[], failedAreas?: readonly string[]): string {
+  const failedSet = failedAreas?.length ? new Set(failedAreas) : undefined
+  const n = { spec: 0, sample: 0, default: 0, fallback: 0, user: 0 }
+  for (const it of items) {
+    if (it.source.kind === 'default' && failedSet?.has(groupOf(it.part))) {
+      n.fallback += 1
+    } else {
+      n[it.source.kind] += 1
+    }
+  }
   return [
     n.spec && `规范写了的${n.spec}项`,
     n.sample && `照范文量的${n.sample}项`,
+    n.fallback && `规范未拆解·暂按通行做法补的${n.fallback}项`,
     n.default && `规范没写、按通行做法补的${n.default}项`,
     n.user && `你定的${n.user}项`,
   ].filter(Boolean).join(' · ')
 }
 
-/** 出处标记：照范文、规范第几条、规范和范文不一致已按范文、默认、你定的。note 是要跟在条目下面的说明。 */
-export function sourceTag(item: FormatItem): { text: string; tone: Tone; title?: string; note?: string } {
+/** 出处标记：照范文、规范第几条、规范和范文不一致已按范文、默认、未拆解兜底、你定的。note 是要跟在条目下面的说明。 */
+export function sourceTag(
+  item: FormatItem,
+  failedAreas?: readonly string[],
+): { text: string; tone: Tone; title?: string; note?: string } {
   const s = item.source
   switch (s.kind) {
     case 'spec':
@@ -43,6 +54,13 @@ export function sourceTag(item: FormatItem): { text: string; tone: Tone; title?:
       if (s.overrides) return { text: '规范和范文不一致，已按范文', tone: 'wait', title: `规范${clauseShort(s.overrides.clause)}：“${s.overrides.quote}”`, note: s.overrides.why }
       return { text: '照范文', tone: 'blue', ...(s.agrees ? { title: `规范${clauseShort(s.agrees.clause)}也这么写：“${s.agrees.quote}”` } : {}) }
     case 'default':
+      if (failedAreas?.includes(groupOf(item.part))) {
+        return {
+          text: '未拆解·暂按通行做法',
+          tone: 'wait',
+          title: '该部位规范未能完成拆解，当前暂按通行做法排，请结合规范核对或切换权限重试。',
+        }
+      }
       return { text: '规范没写·按通行做法', tone: 'plain', title: `规范没写这一项${item.say ? `，按通行做法：${item.say}` : '，按通行做法'}。${plainWhy(s.why)}` }
     case 'user':
       return { text: '你定的', tone: 'blue', ...(s.note ? { title: s.note } : {}) }
@@ -434,7 +452,7 @@ export function resultIndex(report: CheckReport | undefined): Map<string, CheckR
   return new Map((report?.items ?? []).map((r) => [r.id, r]))
 }
 
-export const pendingAsks = (asks: readonly Ask[]): Ask[] => asks.filter((a) => !a.chosen)
+export const pendingAsks = (asks: readonly Ask[]): Ask[] => asks.filter((a) => !a.chosen || a.outcome?.status === 'failed')
 
 export function isWordCheckState(s: SessionState): boolean {
   if (s.mode !== 'check') return false

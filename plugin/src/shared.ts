@@ -138,6 +138,14 @@ export interface HonestSummary {
   default: number
   review: HonestReviewItem[]
   line: string
+  /** 原稿中未出现的元素/部件或未启用的表单槽位（不进主告警，折叠展示）。 */
+  notApplicableCount?: number
+  /** 规范提及但原稿缺失的独立学位论文部件（已合并为至多 1 条缺件提示）。 */
+  omittedParts?: string[]
+  /** 规范中的纯写作/印刷体例参考（引擎不渲染、尺子无法量测，折叠供参考）。 */
+  referenceNotesCount?: number
+  /** 格式拆解未完成或失败的部位 id（用于顶部汇总与底部清单口径统一，区分“未拆解兜底”与“规范未写”）。 */
+  failedAreas?: string[]
 }
 
 /** 成品。 */
@@ -280,6 +288,12 @@ export interface AskOption {
   id: string
   label: string
 }
+/** 异步动作型 Ask（如联网搜配套模板）的实时执行状态。 */
+export interface AskOutcome {
+  status: 'pending' | 'succeeded' | 'failed'
+  message?: string
+  at?: number
+}
 export interface Ask {
   id: string
   title: string
@@ -289,6 +303,8 @@ export interface Ask {
   options: AskOption[]
   /** 用户选了哪个（option id）。 */
   chosen?: string
+  /** 异步动作执行状态（如联网检索进行中/失败；普通决策型 Ask 不设置）。 */
+  outcome?: AskOutcome
   /** 和哪几条格式项有关（点标题能在页面上找到）。 */
   items?: string[]
 }
@@ -363,6 +379,8 @@ export interface SessionState {
   timeouts?: string[]
   /** 本会话第一次开始跑工具的时间戳（面板算总已用时间）。 */
   startedAt?: number
+  /** 二次重排/快捷修复/改封面等新运行轮次的起点时间戳（用于横幅精确计时）。 */
+  currentRunStartedAt?: number
   /** 当前正在执行的阶段工具（面板实时显示“正在做哪一步”）。 */
   activeStage?: ActiveStage
   /** 已通过 deliverables/presented 交付的文件名列表（按顺序对应交付卡片）。 */
@@ -379,6 +397,7 @@ export type StateFields = Partial<Pick<SessionState, 'step' | 'paper' | 'profile
   activeStage?: ActiveStage | null
   turnError?: TurnFailure | null
   quickFix?: QuickFixState | null
+  currentRunStartedAt?: number | null
 }
 
 /** 只帮我查统一统计口径（C-05）：保证 specPass + stdPass === passTotal 且 specPass + stdPass + fail + unmeasured === total。 */
@@ -429,7 +448,7 @@ export type StatePatch =
   /** 整体换掉几个字段（error 为 null 是清掉）。 */
   | { op: 'set'; fields: StateFields }
 
-/** 开排前模型连通性与路由预检结果（宿主端与浏览器端共用）。 */
+/** 开排前模型连通性与工作流沙箱预检结果（宿主端与浏览器端共用）。 */
 export interface ModelPreflightResult {
   ok: boolean
   provider?: string
@@ -438,6 +457,8 @@ export interface ModelPreflightResult {
   code?: string
   status?: number
   error?: string
+  sandboxMode?: string
+  workflowBlocked?: boolean
   alternativeRoute?: { provider: string; model: string; label: string }
 }
 

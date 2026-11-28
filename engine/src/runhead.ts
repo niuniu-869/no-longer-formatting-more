@@ -38,6 +38,9 @@ const LEAD_WS_RE = /^[ \t\u00a0\u3000]+/
 const TRAIL_WS_RE = /[ \t\u00a0\u3000]+$/
 const HEAD_TRAIL_PUNCT_RE = /(?:[:：.。—–]+|-+)$/
 const REST_LEAD_PUNCT_RE = /^(?:[:：.。]|[—–]{1,2}|--)/
+const INTRA_SENTENCE_CONT_RE = /^[，,、；;）》」』】]/
+const POST_STRIP_FORBIDDEN_LEAD_RE = /^[，,、；;。！!？?]/
+const CLAUSE_CONNECTOR_START_RE = /^(?:但|但是|不过|然而|而且|并且|因为|所以|因此|如果|虽然|尽管|即使|哪怕|除非|只有|只要|或者|还是|也就是说|换句话说)/
 const HAS_LETTER_OR_HAN_RE = /[A-Za-z\u3400-\u9fff]/
 const FORBIDDEN_HEAD_PUNCT_RE = /[！？；!?;，,]/
 const SENTENCE_END_IN_PARA_RE = /[。！？；;!?]/
@@ -203,6 +206,7 @@ function parseRunInParagraph(content: readonly Inline[]): ParsedRunIn | undefine
   if (normHeadLen < 2 || normHeadLen > 18) return undefined
   if (!HAS_LETTER_OR_HAN_RE.test(headText)) return undefined
   if (FORBIDDEN_HEAD_PUNCT_RE.test(headText)) return undefined
+  if (CLAUSE_CONNECTOR_START_RE.test(headText)) return undefined
   if (isExcludedRunInLead(headText)) return undefined
 
   // 校验紧随其后的非粗体正文 rest
@@ -217,6 +221,9 @@ function parseRunInParagraph(content: readonly Inline[]): ParsedRunIn | undefine
 
   const hasSeparator = Boolean(hadBoldEndWs || hadRestStartWs || strippedPunct)
   const restTrimmed = restText.trimStart()
+  if (INTRA_SENTENCE_CONT_RE.test(restTrimmed) || POST_STRIP_FORBIDDEN_LEAD_RE.test(restTrimmed)) {
+    return undefined
+  }
   if (!hasSeparator) {
     if (!normRest.startsWith(normHead) && NO_SEP_PREDICATE_START_RE.test(restTrimmed)) {
       return undefined
@@ -303,8 +310,13 @@ export function detectRunInHeadings(doc: Doc): RunInDetection {
   const totalWithSep = groups.reduce((acc, g) => acc + g.candidates.filter((c) => c.hasSeparator).length, 0)
   const clusters: RunInCluster[] = []
   for (const g of groups) {
-    const isCluster = g.candidates.length >= 2 || (totalWithSep >= 3 && g.candidates.some((c) => c.hasSeparator))
-    if (!isCluster) continue
+    // 禁止无分隔符的强调句搭同节带冒号/空格分隔小标题的便车；仅允许各自同构聚类（保留纯无分隔符的规范同簇，如“角色设定/环境与感知/调度与恢复”）
+    const withSep = g.candidates.filter((c) => c.hasSeparator)
+    const noSep = g.candidates.filter((c) => !c.hasSeparator)
+    const keepWithSep = withSep.length >= 2 || (totalWithSep >= 3 && withSep.length >= 1)
+    const keepNoSep = noSep.length >= 2
+    const selected = g.candidates.filter((c) => (c.hasSeparator ? keepWithSep : keepNoSep))
+    if (!selected.length) continue
     const targetLevel: 2 | 3 | 4 | undefined =
       g.parentLevel === undefined ? 2 : g.parentLevel < 4 ? ((g.parentLevel + 1) as 2 | 3 | 4) : undefined
     const canPromote = targetLevel !== undefined
@@ -315,7 +327,7 @@ export function detectRunInHeadings(doc: Doc): RunInDetection {
       ...(g.parentLevel ? { parentLevel: g.parentLevel } : {}),
       ...(targetLevel ? { targetLevel } : {}),
       canPromote,
-      hits: g.candidates,
+      hits: selected,
     })
   }
 

@@ -1267,7 +1267,28 @@ export function cleanOptionSay(say: string, value?: unknown, prop?: string, unit
   return s || humanizeValue(value, prop, unit)
 }
 
-/** 合并同一文档中高度重复的体制/模式二选一分歧卡，保留代表卡片并把关联格式项收进 items。 */
+/** 判断一条 unsure 是否属于可执行且值得打扰用户的真实排版分歧（剔除物理印刷色、纯自然语言套话伪二选一、规范排印残缺的范围猜测）。 */
+export function isActionableUnsure(u: Unsure): boolean {
+  if (!u.alt) return false
+  // 1) 物理印刷/装订属性：PDF/Word 引擎不渲染，问用户二选一不会产生任何版面差异
+  if ((u.part === '封面' && u.prop === '颜色') || u.part === '装订' || u.part === '书脊') return false
+  const s1 = cleanOptionSay(u.say, u.value, u.prop, u.unit).trim()
+  const s2 = cleanOptionSay(u.alt.say, u.alt.value, u.prop, u.alt.unit).trim()
+  if (!s1 || !s2 || s1 === s2) return false
+  // 2) 规范自身排印残缺（如 “1(1.5”）且已有通行默认取法时，静默落位到格式清单允许微调即可，不强行弹窗
+  if (/排印残缺/.test(u.why) && /照范围取中/.test(s2)) return false
+  // 3) 伪二选一拦截：编号格式/其他/内容/顺序类若两项均为泛泛的中文长句原则（不含具体样式/编号范例），选哪个都不驱动引擎
+  if (u.prop === '编号格式' || u.prop === '其他' || u.prop === '内容' || u.prop === '顺序') {
+    const looksConcrete = (s: string) =>
+      /[0-9A-Za-z]|\[|［|【|第[一二三\d]|（[一二三\d]）|\([一二三\d]\)|冒号|参考文献[：:]|左顶格|居中|居左|居右|加粗|斜体|宋体|黑体|仿宋|楷体|小[三四五]|[三四五]号|磅|倍|厘米|毫米|顺序编码|著者|出版年/.test(s)
+    if (!looksConcrete(s1) && !looksConcrete(s2) && [...s1].length >= 8 && [...s2].length >= 8) {
+      return false
+    }
+  }
+  return true
+}
+
+/** 合并同一文档中高度重复的体制/模式二选一分歧卡及同条款强耦合选项（如参考文献标题写法与对齐），保留代表卡片并把关联格式项收进 items。 */
 export function dedupeAsks<T extends { id: string; title: string; detail: string; options: { id: string; label: string }[]; items?: string[]; chosen?: string }>(
   asks: readonly T[],
 ): (T & { items?: string[] })[] {
@@ -1287,6 +1308,12 @@ export function dedupeAsks<T extends { id: string; title: string; detail: string
       }
       const modeMatch = joined.match(/(模式|方式|方案|样式|体制)\s*[一1A][\s\S]{0,60}?\1\s*[二2B]/)
       if (modeMatch) return `unsure:regime-${modeMatch[1]}`
+      // 同部位且引自规范同一原文条款的强耦合二选一（如“参考文献：”左顶格 vs “［参考文献］”居中）合并为一张套组卡
+      const partPrefix = /^([^「·：:的\s]{2,8})/.exec(a.title)?.[1]
+      const quoteSame = /规范\s*\S+\s*写“([^”]{8,})”/.exec(a.detail)
+      if (partPrefix && quoteSame && a.options.length === 2 && /或/.test(quoteSame[1]!)) {
+        return `unsure:coupled:${partPrefix}|${quoteSame[1]}`
+      }
       if (a.options.length === 2) {
         const o0 = normOpt(a.options[0]!.label)
         const o1 = normOpt(a.options[1]!.label)
@@ -1326,6 +1353,17 @@ export function dedupeAsks<T extends { id: string; title: string; detail: string
     }
     const mergedItems = [...new Set([...(existing.items ?? [rawIdOf(existing.id)]), ...(item.items ?? [rawIdOf(item.id)])])]
     existing.items = mergedItems
+    // 耦合套组打包时把关联维度拼进选项文案（如 按「参考文献：· 左顶格」 / 按「［参考文献］· 居中」）
+    if (fp.startsWith('unsure:coupled:') && existing.options.length === 2 && item.options.length === 2) {
+      const cleanVal = (l: string) => stripAndBalanceQuotes(l.replace(/^按/, '').trim())
+      for (let idx = 0; idx < 2; idx++) {
+        const v1 = cleanVal(existing.options[idx]!.label)
+        const v2 = cleanVal(item.options[idx]!.label)
+        if (v2 && !v1.includes(v2)) {
+          existing.options[idx] = { ...existing.options[idx]!, label: `按「${v1} · ${v2}」` }
+        }
+      }
+    }
   }
 
   for (const a of out) {

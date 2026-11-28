@@ -21,7 +21,7 @@ import type { PdfPrinter } from '../chrome.ts'
 import type { FlowItem } from '../flow.ts'
 import type { LeftOut, ReviewItem } from '../index.ts'
 import { type CoverSlot, coverFromMeta, coverFromPart, coverSlotOf, hasCoverLayout, resolveCover } from './cover.ts'
-import { DECL_NAME, type Declaration, type DeclKey, declarationsFromDoc, declBoxes, declKeysInText, declOrder, declPerPage, declTemplate, declTitle, hasDeclLayout } from './declaration.ts'
+import { DECL_NAME, type Declaration, type DeclKey, declarationsFromDoc, declBoxes, declKeysInText, declOrder, declPerPage, declTemplate, declTitle, hasDeclLayout, hasDeclarationBody } from './declaration.ts'
 import { type FixedBox, type FixedImage, printFixed } from './fixed.ts'
 import { drawFormLines, formCss, type FormLine, formPage, formRows } from './form.ts'
 import { resolveOrder } from './plan.ts'
@@ -239,17 +239,19 @@ export function planCover(doc: Doc, profile: Profile, paper: { width: number; he
     const markEmittedTpl = (key: DeclKey, d: Declaration) => {
       emittedKeys.add(key)
       // 只有另一份声明没有独立模板时，才把本模板正文顺带涵盖的声明种类算作已排（防止共用大标题“原创性声明和使用授权说明”吞掉单独的 copyright 模板）
-      for (const k of bodyKeysOf(d)) if (k === key || !declTemplate(profile, k)) emittedKeys.add(k)
+      for (const k of bodyKeysOf(d)) if (k === key || !hasDeclarationBody(declTemplate(profile, k))) emittedKeys.add(k)
     }
     const docCovering = (key: DeclKey) =>
       fromDoc.find((x) => !usedDoc.has(x) && (x.key === key || bodyKeysOf(x).includes(key)))
+    const skippedTitleOnly: string[] = []
     for (const key of want) {
       if (emittedKeys.has(key)) continue
       const d = fromDoc.find((x) => !usedDoc.has(x) && x.key === key) ?? docCovering(key)
       const tplItem = findItem(profile, '声明页', '内容', { slot: key })
-      const paras = declTemplate(profile, key)
-      // 学校规范或模板明确给了这一份声明的标准文字（source !== 'default'）时，同一种声明只留一份（按学校模板排，原稿那份进 leftOut）；
-      // 只有通用兜底文字（source === 'default'，即“原稿没有时用兜底文字”）才优先保留原稿自己的声明。
+      const rawParas = declTemplate(profile, key)
+      const paras = hasDeclarationBody(rawParas) ? rawParas : undefined
+      // 学校规范或模板明确给了这一份声明的标准文字（source !== 'default' 且含实质正文）时，同一种声明只留一份（按学校模板排，原稿那份进 leftOut）；
+      // 只有通用兜底文字（source === 'default'，即“原稿没有时用兜底文字”）或仅有标题无正文的空壳模板才保留原稿自己的声明。
       const preferTemplate = !!paras && (coverForm || (tplItem !== undefined && tplItem.source.kind !== 'default'))
       if (d && !preferTemplate) {
         // 如果原稿这一份声明合排了多种（如“原创性+使用授权”），而另一种没有单独的学校规范模板，直接排原稿这一份并记下涵盖的全部种类
@@ -261,7 +263,7 @@ export function planCover(doc: Doc, profile: Profile, paper: { width: number; he
           // 如果原稿一份合排了两种声明，但档案只给了其中一种的规范模板，保留原稿合排声明避免丢掉另一种声明
           const dKeys = bodyKeysOf(d)
           const tplKeys = paras ? declKeysInText(paras.filter((x) => x.kind !== 'T').map((p) => inlineText(p.content)).join('')) : []
-          const uncovered = dKeys.filter((k) => k !== key && !tplKeys.includes(k) && !declTemplate(profile, k))
+          const uncovered = dKeys.filter((k) => k !== key && !tplKeys.includes(k) && !hasDeclarationBody(declTemplate(profile, k)))
           if (uncovered.length) {
             usedDoc.add(d)
             list.push(d)
@@ -274,7 +276,8 @@ export function planCover(doc: Doc, profile: Profile, paper: { width: number; he
           if (!same) plan.warnings.push(`原稿里的${declTitle(d) || DECL_NAME[key]}和档案模板的${DECL_NAME[key]}文字不同，用了模板的文字`)
         }
         if (!paras) {
-          plan.warnings.push(`原稿里没有${DECL_NAME[key]}，档案里也没有它的模板文字，没排`)
+          if (rawParas?.length) skippedTitleOnly.push(DECL_NAME[key])
+          else plan.warnings.push(`原稿里没有${DECL_NAME[key]}，档案里也没有它的模板文字，没排`)
           continue
         }
         const genDecl: Declaration = { key, paras, parts: [] }
@@ -282,6 +285,9 @@ export function planCover(doc: Doc, profile: Profile, paper: { width: number; he
         markEmittedTpl(key, genDecl)
         if (!d) generated.push(DECL_NAME[key])
       }
+    }
+    if (skippedTitleOnly.length) {
+      plan.warnings.push(`原稿里没有${skippedTitleOnly.join('、')}，规范只写了声明名称、未随附声明正文模板，已跳过声明页`)
     }
     // 认不出是哪一份的声明：照排原稿封面的档案照原稿的顺序排在后面；填写式或已被模板覆盖的不重复排
     const other = fromDoc.filter((x) => !usedDoc.has(x) && !dropped.includes(x))

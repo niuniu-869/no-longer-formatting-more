@@ -14,7 +14,7 @@ import {
 import { EDITABLE_PROPS, presetsForProp } from '../useredit.ts'
 import { dismissSubagentPopovers, syncPanelRootTopOffset, triggerHostNewSession, triggerHostOpenSettings } from './host.ts'
 import css from './Panel.module.css'
-import { checkModelPreflight, downloadUrl, loadPdf } from './pdf.ts'
+import { checkModelPreflight, clearPdfCache, downloadUrl, loadPdf } from './pdf.ts'
 import {
   badDimKeys, checkTally, extractWordWhere, headline, honestClauseBadge, humanizeCheckWhy, humanizeHonestSay, humanizeHonestWhy, humanizePartName, humanizeReviewWhere,
   humanizeRoundAbout, humanizeSlipText, humanizeWordText, isStoppedMidway, isVerifyRoundDone, isWordCheckState, locateItem, numbersLine, pageDims, pageMarks,
@@ -389,8 +389,9 @@ function Head({ c, children }: { c: ViewContext; children?: ReactNode }) {
     const starts = state.rounds.map((r) => r.startedAt).filter((x): x is number => typeof x === 'number')
     return starts.length ? Math.min(...starts) : undefined
   }, [state.rounds])
-  const runStart = state.startedAt ?? state.activeStage?.startedAt ?? earliestRoundStart
-  const elapsedText = running && runStart && now >= runStart ? `已用${formatDuration(now - runStart)}` : ''
+  const runStart = state.currentRunStartedAt ?? state.startedAt ?? state.activeStage?.startedAt ?? earliestRoundStart
+  const isFollowUpRun = Boolean(state.currentRunStartedAt && state.startedAt && state.currentRunStartedAt > state.startedAt)
+  const elapsedText = running && runStart && now >= runStart ? `${isFollowUpRun ? '本次重排已用' : '已用'}${formatDuration(now - runStart)}` : ''
   const stageText = state.activeStage?.label ?? (running ? (state.step === 'format' ? '正在准备：读取论文与拆解格式' : state.step === 'deliver' ? '正在导出交付文件' : '正在运行排版与核对') : '')
 
   const verifyRoundDone = isVerifyRoundDone(state)
@@ -567,10 +568,22 @@ function Head({ c, children }: { c: ViewContext; children?: ReactNode }) {
           </div>
           <ul className={css.counts} data-nlfm-counts="honest">
             <li><b>{honest.pass}</b>按规范通过</li>
-            <li><b>{honest.default}</b>规范没写·按通行做法排</li>
+            <li><b>{honest.default}</b>{honest.failedAreas?.length ? '按通行做法补（含未拆解部位）' : '规范没写·按通行做法排'}</li>
             <li><b>{honest.review.length}</b>需要你复核</li>
             {waiting > 0 && <li><b>{waiting}</b>等你定</li>}
           </ul>
+          {((honest.notApplicableCount ?? 0) > 0 || (honest.referenceNotesCount ?? 0) > 0) && (
+            <p className={css.foldedHint} data-nlfm-folded-hint="">
+              已自动收起：
+              {[
+                (honest.notApplicableCount ?? 0) > 0
+                  ? `本稿未涉及的${honest.notApplicableCount}项规范要求${honest.omittedParts?.length ? `（如${honest.omittedParts.slice(0, 4).join('、')}${honest.omittedParts.length > 4 ? '等' : ''}）` : ''}`
+                  : '',
+                (honest.referenceNotesCount ?? 0) > 0 ? `${honest.referenceNotesCount}条写作体例/印装参考` : '',
+              ].filter(Boolean).join('；')}
+              （完整明细见「下载复核清单」）。
+            </p>
+          )}
         </>
       ) : report ? (
         <>
@@ -1073,8 +1086,8 @@ export function Asks({
 }) {
   const [expanded, setExpanded] = useState(initialExpanded)
   if (!asks.length) return null
-  const unanswered = asks.filter((a) => !a.chosen)
-  const answered = asks.filter((a) => !!a.chosen)
+  const unanswered = asks.filter((a) => !a.chosen || a.outcome?.status === 'failed')
+  const answered = asks.filter((a) => !!a.chosen && a.outcome?.status !== 'failed')
   const hiddenCount = !expanded && unanswered.length > MAX_VISIBLE_PENDING_ASKS ? unanswered.length - MAX_VISIBLE_PENDING_ASKS : 0
   const visible = hiddenCount > 0 ? [...unanswered.slice(0, MAX_VISIBLE_PENDING_ASKS), ...answered] : [...unanswered, ...answered]
   const open = unanswered.length > 0
@@ -1087,15 +1100,27 @@ export function Asks({
       )}
       {visible.map((a) => {
         const target = a.items?.find((id) => c.canPick(id))
-        const chosen = a.options.find((o) => o.id === a.chosen)
+        const outcome = a.outcome
+        const isFailed = outcome?.status === 'failed'
+        const isPending = outcome?.status === 'pending'
+        const chosen = !isFailed ? a.options.find((o) => o.id === a.chosen) : undefined
+        const badgeTone = isFailed ? css.fail : isPending ? css.blue : chosen ? css.ok : css.wait
+        const badgeText = isFailed ? '执行失败' : isPending ? '处理中' : chosen ? '已定' : '等你定'
         return (
-          <div key={a.id} className={cx(css.item, !chosen && css.wait)} data-nlfm-ask={a.id}>
-            <div className={css.tags}><span className={cx(css.tag, chosen ? css.ok : css.wait)}>{chosen ? '已定' : '等你定'}</span></div>
+          <div key={a.id} className={cx(css.item, isFailed ? css.fail : !chosen && css.wait)} data-nlfm-ask={a.id}>
+            <div className={css.tags}><span className={cx(css.tag, badgeTone)}>{badgeText}</span></div>
             <h3>{target ? <button type="button" onClick={() => c.pick(target)}>{tightenCjkSpacing(a.title)}</button> : tightenCjkSpacing(a.title)}</h3>
             <p>{tightenCjkSpacing(a.detail)}</p>
+            {isFailed && outcome?.message && (
+              <p className={css.trouble} role="alert" data-nlfm-ask-failed={a.id}>{tightenCjkSpacing(outcome.message)}</p>
+            )}
             {chosen ? (
-              <div className={css.chosen}>
-                你选了：<b>{chosen.label}</b>
+              <div className={css.chosen} data-nlfm-ask-pending={isPending ? a.id : undefined}>
+                {isPending ? (
+                  <span>{tightenCjkSpacing(outcome?.message ?? `正在执行：${chosen.label}`)}</span>
+                ) : (
+                  <>你选了：<b>{chosen.label}</b></>
+                )}
                 <button type="button" className={cx(css.btn, css.ghost)} onClick={() => c.actions.answer(a.id, null)}>重新选</button>
               </div>
             ) : (
@@ -1146,6 +1171,7 @@ export function FormatList({
   const alreadyBuilt = !!c.state.output
   const status = (it: FormatItem) => c.results.get(it.id)?.status ?? 'unmeasured'
   const list = only ? c.state.profile.items.filter((it) => status(it) === only) : c.state.profile.items
+  const failedAreas = c.state.output?.honest?.failedAreas
   const rows = (items: FormatItem[]) => {
     const order = new Map<string, number>()
     for (const it of items) if (!order.has(it.part)) order.set(it.part, order.size)
@@ -1162,6 +1188,7 @@ export function FormatList({
           r={c.results.get(it.id)}
           numbers={c.numbers}
           selected={c.located?.id === it.id}
+          {...(failedAreas?.length ? { failedAreas } : {})}
           {...(c.canPick(it.id) ? { onPick: () => c.pick(it.id) } : {})}
           {...(editable ? {
             alreadyBuilt,
@@ -1175,7 +1202,7 @@ export function FormatList({
   if (flat) return <div data-nlfm-list={only ?? 'all'}>{groups.map((g) => <div key={g.id}>{rows(g.items)}</div>)}</div>
   return (
     <div data-nlfm-list={only ?? 'all'}>
-      {!only && <p className={css.legend} data-nlfm-legend>{sourceLegend(list)}</p>}
+      {!only && <p className={css.legend} data-nlfm-legend>{sourceLegend(list, failedAreas)}</p>}
       {groups.map((g, i) => {
         const st: GroupStats = { pass: 0, fail: 0, unmeasured: 0 }
         for (const it of g.items) st[status(it)] += 1
@@ -1194,6 +1221,7 @@ export function Row({
   r,
   numbers,
   selected,
+  failedAreas,
   onPick,
   alreadyBuilt,
   onEdit,
@@ -1202,6 +1230,7 @@ export function Row({
   r: CheckResult | undefined
   numbers: boolean
   selected: boolean
+  failedAreas?: readonly string[]
   onPick?: () => void
   alreadyBuilt?: boolean
   onEdit?: (value: string, rebuild: boolean) => Promise<{ ok: true; relayed?: boolean } | { ok: false; error: string }>
@@ -1216,7 +1245,7 @@ export function Row({
     setDraftVal(item.say)
   }, [item.say])
 
-  const tag = sourceTag(item)
+  const tag = sourceTag(item, failedAreas)
   const st = r?.status ?? 'unmeasured'
   const failNote = st === 'fail' ? [whereText(r?.where), humanizeCheckWhy(r?.why)].filter(Boolean).join('：') : ''
   const presets = editing ? presetsForProp(item.prop, item.part) : []
@@ -1535,6 +1564,7 @@ export function PagePreview({
   const [doc, setDoc] = useState<PDFDocumentProxy>()
   const [paper, setPaper] = useState(A4)
   const [failed, setFailed] = useState<string>()
+  const [reloadKey, setReloadKey] = useState(0)
   const [sampleDoc, setSampleDoc] = useState<PDFDocumentProxy>()
   const [samplePaper, setSamplePaper] = useState(A4)
   const [samplePages, setSamplePages] = useState(1)
@@ -1575,7 +1605,7 @@ export function PagePreview({
     return () => {
       alive = false
     }
-  }, [output.pdf])
+  }, [output.pdf, reloadKey])
 
   useEffect(() => {
     if (effectiveSpread !== 'sample' || !output.samplePdf) return undefined
@@ -1632,6 +1662,41 @@ export function PagePreview({
   const rightPage = effectiveSpread === 'dual' ? Math.min(pages, leftPage + 1) : page
   const mineLabel = state.mode === 'check' ? '你的PDF' : '我的成品'
   const sPage = Math.min(Math.max(1, samplePage), samplePages)
+
+  const retryLoad = () => {
+    clearPdfCache(output.pdf)
+    setDoc(undefined)
+    setFailed(undefined)
+    setReloadKey((k) => k + 1)
+  }
+
+  const renderFallback = (pageNum: number) => {
+    const rawHref = output.pdf
+      ? (typeof document !== 'undefined' && document.baseURI ? new URL(output.pdf, document.baseURI).href : output.pdf)
+      : undefined
+    return (
+      <div className={css.pdfFallback} data-nlfm-preview-fallback="">
+        <div className={css.pdfFallbackBar}>
+          <span>页面没有打开：{failed}（已切换浏览器内置预览）</span>
+          <span className={css.pdfFallbackActs}>
+            <button type="button" className={css.btn} onClick={retryLoad}>重试</button>
+            {rawHref && (
+              <a className={css.btn} href={`${rawHref}#page=${pageNum}`} target="_blank" rel="noreferrer">新窗口打开</a>
+            )}
+            <a className={css.btn} href={downloadUrl(state.session, 'pdf')} download>下载PDF</a>
+          </span>
+        </div>
+        {rawHref && (
+          <iframe
+            key={`${rawHref}-${pageNum}`}
+            src={`${rawHref}#page=${pageNum}&view=FitH`}
+            title={`成品PDF第${pageNum}页`}
+            className={css.pdfFallbackFrame}
+          />
+        )}
+      </div>
+    )
+  }
 
   return (
     <section
@@ -1712,7 +1777,7 @@ export function PagePreview({
         {effectiveSpread === 'single' ? (
           <div className={css.sheet} style={{ width, height: height || 200 }}>
             {failed ? (
-              <div className={css.sheetMsg}>页面没有打开：{failed}</div>
+              renderFallback(page)
             ) : !doc ? (
               <div className={css.sheetMsg}>正在打开…</div>
             ) : (
@@ -1762,7 +1827,7 @@ export function PagePreview({
               </figcaption>
               <div className={css.sheet} style={{ width, height: height || 200 }}>
                 {failed ? (
-                  <div className={css.sheetMsg}>页面没有打开：{failed}</div>
+                  renderFallback(page)
                 ) : !doc ? (
                   <div className={css.sheetMsg}>正在打开…</div>
                 ) : (
@@ -1781,7 +1846,7 @@ export function PagePreview({
               </figcaption>
               <div className={css.sheet} style={{ width, height: height || 200 }}>
                 {failed ? (
-                  <div className={css.sheetMsg}>页面没有打开：{failed}</div>
+                  renderFallback(leftPage)
                 ) : !doc ? (
                   <div className={css.sheetMsg}>正在打开…</div>
                 ) : (
@@ -1797,7 +1862,7 @@ export function PagePreview({
               </figcaption>
               <div className={css.sheet} style={{ width, height: height || 200 }}>
                 {failed ? (
-                  <div className={css.sheetMsg}>页面没有打开：{failed}</div>
+                  renderFallback(rightPage)
                 ) : !doc ? (
                   <div className={css.sheetMsg}>正在打开…</div>
                 ) : (

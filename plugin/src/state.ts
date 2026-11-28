@@ -50,17 +50,19 @@ export function applyPatch(state: SessionState, patch: StatePatch, rev: number):
       return { ...state, asks, rev }
     }
     case 'set': {
-      const { error, activeStage, turnError, quickFix, ...rest } = patch.fields
-      const { error: _old, activeStage: _oldStage, turnError: _oldTurnErr, quickFix: _oldQf, ...base } = state
+      const { error, activeStage, turnError, quickFix, currentRunStartedAt, ...rest } = patch.fields
+      const { error: _old, activeStage: _oldStage, turnError: _oldTurnErr, quickFix: _oldQf, currentRunStartedAt: _oldCurRun, ...base } = state
       let next: SessionState = { ...base, ...rest, rev }
       const keepError = error === undefined ? state.error : error === null ? undefined : error
       const keepStage = activeStage === undefined ? state.activeStage : activeStage === null ? undefined : activeStage
       const keepTurnError = turnError === undefined ? state.turnError : turnError === null ? undefined : turnError
       const keepQuickFix = quickFix === undefined ? state.quickFix : quickFix === null ? undefined : quickFix
+      const keepCurRun = currentRunStartedAt === undefined ? state.currentRunStartedAt : currentRunStartedAt === null ? undefined : currentRunStartedAt
       if (keepError !== undefined) next = { ...next, error: keepError }
       if (keepStage !== undefined) next = { ...next, activeStage: keepStage }
       if (keepTurnError !== undefined) next = { ...next, turnError: keepTurnError }
       if (keepQuickFix !== undefined) next = { ...next, quickFix: keepQuickFix }
+      if (keepCurRun !== undefined) next = { ...next, currentRunStartedAt: keepCurRun }
       return next
     }
   }

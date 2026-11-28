@@ -21,7 +21,7 @@ import { type Block, type Doc, type Figure, type Footnote, type Heading, type In
 import { type Align, findItem, type Profile } from '../profile.ts'
 import { applyProfileNumbering } from '../render/numbering.ts'
 import { applyRefContainerItalics } from '../render/ref-italic.ts'
-import { DECL_NAME, type Declaration, type DeclKey, declarationsFromDoc, declKeysInText, declOrder, declTemplate, declTitle, hasDeclLayout } from '../render/parts/declaration.ts'
+import { DECL_NAME, type Declaration, type DeclKey, declarationsFromDoc, declKeysInText, declOrder, declTemplate, declTitle, hasDeclLayout, hasDeclarationBody } from '../render/parts/declaration.ts'
 import { enLabel, GROUP_OF, orderParts, partTitle, resolveOrder, shiftAppendix, tocHeadings } from '../render/parts/plan.ts'
 import { HEADING_PART, stripWholeHeadingItalic } from '../render/flow.ts'
 import { stripLeadingParagraphWhitespace } from '../render/blocks/paragraph.ts'
@@ -785,7 +785,7 @@ function resolveWordDeclParts(
       want.some((k) => {
         const it = findItem(profile, '声明页', '内容', { slot: k })
         note(it)
-        return !!declTemplate(profile, k) && it !== undefined && it.source.kind !== 'default'
+        return hasDeclarationBody(declTemplate(profile, k)) && it !== undefined && it.source.kind !== 'default'
       }))
   if (!hasSpecDecl) return { parts: [...rawDeclParts], generated: [], warnings: [], usedIds: [...usedIds] }
 
@@ -808,7 +808,7 @@ function resolveWordDeclParts(
   }
   const markEmittedTpl = (key: DeclKey, d: Declaration) => {
     emittedKeys.add(key)
-    for (const k of bodyKeysOf(d)) if (k === key || !declTemplate(profile, k)) emittedKeys.add(k)
+    for (const k of bodyKeysOf(d)) if (k === key || !hasDeclarationBody(declTemplate(profile, k))) emittedKeys.add(k)
   }
   const docCovering = (key: DeclKey) => fromDoc.find((x) => !usedDoc.has(x) && (x.key === key || bodyKeysOf(x).includes(key)))
 
@@ -817,7 +817,8 @@ function resolveWordDeclParts(
     const d = fromDoc.find((x) => !usedDoc.has(x) && x.key === key) ?? docCovering(key)
     const tplItem = findItem(profile, '声明页', '内容', { slot: key })
     note(tplItem)
-    const paras = declTemplate(profile, key)
+    const rawParas = declTemplate(profile, key)
+    const paras = hasDeclarationBody(rawParas) ? rawParas : undefined
     const preferTemplate = !!paras && (coverForm || (tplItem !== undefined && tplItem.source.kind !== 'default'))
     if (d && !preferTemplate) {
       usedDoc.add(d)
@@ -830,7 +831,7 @@ function resolveWordDeclParts(
         const uncovered = dKeys.filter((k) => {
           if (k === key || tplKeys.includes(k)) return false
           note(findItem(profile, '声明页', '内容', { slot: k }))
-          return !declTemplate(profile, k)
+          return !hasDeclarationBody(declTemplate(profile, k))
         })
         if (uncovered.length) {
           usedDoc.add(d)

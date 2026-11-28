@@ -263,6 +263,22 @@ export function createPanel(sessions?: () => SessionsLike | undefined, sidebar?:
         }
       : undefined
 
+    // 窄屏互斥：左侧导航抽屉被打开时（_frame 失去 data-sidebar-collapsed），自动收起右侧面板避免双层叠撞
+    useEffect(() => {
+      if (typeof window === 'undefined' || typeof document === 'undefined' || typeof MutationObserver !== 'function' || !closePanel) {
+        return undefined
+      }
+      const frame = document.querySelector('[class*="_frame"]')
+      if (!frame) return undefined
+      const mo = new MutationObserver(() => {
+        if (window.innerWidth <= 768 && !frame.hasAttribute('data-sidebar-collapsed') && isRightPanelExpanded(probeRef.current, sidebar)) {
+          closePanel()
+        }
+      })
+      mo.observe(frame, { attributes: true, attributeFilter: ['data-sidebar-collapsed'] })
+      return () => mo.disconnect()
+    }, [sessionId, Boolean(sidebar)])
+
     // 打开或切换右侧排版面板、以及排版运行态变化时，自动收起宿主悬停残留的“子智能体”浮层，避免遮挡面板左侧按钮
     useEffect(() => {
       dismissSubagentPopovers()

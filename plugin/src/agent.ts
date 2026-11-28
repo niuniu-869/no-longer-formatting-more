@@ -25,7 +25,7 @@ import { initialState } from './rounds.ts'
 import { extOf, PAPER_EXTS as PAPER_EXTS_OF, SAMPLE_EXTS, SPEC_EXTS } from './intake.ts'
 import { type BoundInputs, boundFromEnv, combineFormatSpecs, formatFilesProblem } from './inputs.ts'
 import { hydrateStateFromDir } from './index.ts'
-import { alignAgentRequestIfDefaultOfficialBroken } from './model-preflight.ts'
+import { alignAgentRequestIfDefaultOfficialBroken, resolveAlignedRouteIfDefaultOfficialBroken } from './model-preflight.ts'
 import { loadSearchedCandidate, markSearchedCandidateConfirmed, resolveSearchedSpecForPrepare, SEARCH_ASK_ID, searchFormatSpec } from './search-format.ts'
 import { type Intake, type IntakeFile, MODE_LABELS, MODE_TOOLS, MODES, type Mode, PROGRESS_SERVICE, type SessionState, STATE_SERVICE, TOOL, type ToolName } from './shared.ts'
 import {
@@ -101,7 +101,7 @@ const COMMON = [
   '工具报错时，把错误用一句话如实告诉用户，说清卡在哪一步；不要自己换别的办法，也不要编造接口或怪罪用户操作。',
   '工具结果里有 selfCheck 或 summary 时，三类项数（按规范核对通过、按通行做法、需要你复核）严格照工具返回的一份数字说，绝不自己另算另一套总数。',
   '工具结果里的 warnings 是排版引擎的其余提醒，挑要紧的用人话告诉用户，面板上也会列出来。',
-  '排版的工具结果里另有四样，面板上都单独列着，你只用一两句话点到：review 是要用户看一眼的事（说第几页、哪一栏、怎么了）；cover 是封面上的栏（fromPaper 是从原稿封面上认出来的、请用户在面板上看一眼对不对，empty 是还空着的，不拦着交，用户可以在面板上填好点“按新的封面重排”，也可以直接在对话里告诉你）；notTypeset 是原稿里没有照排的块（封面、声明按学校模板重新生成的说一句就行，lostFromPdf 大于0的要说清成品PDF里少了这几块）；notRead 大于0时一定要告诉用户“原稿里有几处没读进来，成品里没有”，请他在面板上看是哪几处。这几样只照数量和原因说，不复述论文的文字，不问用户封面上填的是什么值。',
+  '排版的工具结果里另有四样，面板上都单独列着，你只用一两句话点到：review 是要用户看一眼的事（说第几页、哪一栏、怎么了）；cover 是封面上的栏（只有当 cover.panelEditable 为 true 时，fromPaper 是从原稿封面上认出来的、请用户在面板上看一眼对不对，empty 是还空着的，用户可以在面板上填好点“按新的封面重排”或在对话里告诉你；当 cover.panelEditable 为 false 时，封面照原稿排且右侧面板没有封面输入框，严禁让用户去面板填封面或点“按新的封面重排”）；notTypeset 是原稿里没有照排的块（封面、声明按学校模板重新生成的说一句就行，lostFromPdf 大于0的要说清成品PDF里少了这几块）；notRead 大于0时一定要告诉用户“原稿里有几处没读进来，成品里没有”，请他在面板上看是哪几处。这几样只照数量和原因说，不复述论文的文字，不问用户封面上填的是什么值。',
   '拆格式时不向用户要磅值、基线位置、页眉线粗细这类数值，也不要用户补交范文或解释规范：范文能量的由代码直接写入，规范没写的由代码按通行做法补齐，拆格式的结果只核对排版必需项齐不齐。missingForTypeset 不为空说明排不出来，如实告诉用户缺哪几项，不要硬往下排。',
   '拆格式的结果里有 unsure 时，要用户定的照 asks 一次列出来；unsureNotes 是拿不准但只有一种取法的，用一句话告诉用户现在按哪种处理。',
   `若准备段或循环返回的 asks 含 spec-supplement（规范引用了未上传的外部封面或声明附件），不要自行中断当前流程，如实告知用户；若用户选择让排版员联网补齐，再调用 ${TOOL.search}（传 supplement: true），等用户确认后再重跑准备、排版循环和交付。`,
@@ -311,15 +311,17 @@ export function apply(ctx: Context, config: Config): void {
   const hostTools = ctx.tools.schemas().map((t) => t.name).filter((n) => !ours.has(n) && !RESERVED.has(n))
 
   const explicitChildEffort = config.childReasoningEffort || process.env.NLFM_CHILD_EFFORT || ''
+  // 旧版 DSH（无 agent.model.select）才走 agent/request 瀑布流回退；DSH 0.2.2+ 在 agent/created 里用 agent.model.select()，绝不在 step preparation 之后修改 provider/model/reasoningEffort
   ctx.on('agent/request', async (payload, next) => {
     const rawReq = await next()
     const agentObj = (payload as { agent?: unknown } | undefined)?.agent
+    const hasModelSelect = typeof (agentObj as { model?: { select?: unknown } } | undefined)?.model?.select === 'function'
+    if (hasModelSelect) return rawReq
     const req = await alignAgentRequestIfDefaultOfficialBroken(ctx, agentObj, rawReq)
     const baseEffort = config.reasoningEffort || (req as { reasoningEffort?: string }).reasoningEffort || ''
     const child = isChildAgent(agentObj)
     if (child) {
       if (explicitChildEffort) return { ...req, reasoningEffort: explicitChildEffort as never }
-      // DeepSeek 适配器（off | low | high | max）下父会话设了 max 时，子 agent 自动降为 low，避免多轮工具调用消耗巨额思考 Token
       if (baseEffort === 'max') return { ...req, reasoningEffort: 'low' as never }
     }
     if (config.reasoningEffort) return { ...req, reasoningEffort: config.reasoningEffort as never }
@@ -387,14 +389,16 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
-  /** 记录当前活跃阶段和会话开始时间戳，面板据此显示实时步数与耗时。 */
+  /** 记录当前活跃阶段和会话/本轮开始时间戳，面板据此显示实时步数与精确耗时（二次重排不叠加历史空闲时间）。 */
   async function withActiveStage<T>(w: Work, tool: string, label: string, fn: () => Promise<T>): Promise<T> {
     const now = Date.now()
     const cur = w.state.get()
+    const isFollowupRun = cur.step === 'deliver' || tool === TOOL.decide || tool === TOOL.search
     w.state.apply({
       op: 'set',
       fields: {
         ...(cur.startedAt === undefined ? { startedAt: now } : {}),
+        ...(isFollowupRun ? { currentRunStartedAt: now } : cur.currentRunStartedAt === undefined ? { currentRunStartedAt: cur.startedAt ?? now } : {}),
         activeStage: { tool, label, startedAt: now },
         error: null,
       },
@@ -1146,8 +1150,40 @@ export function apply(ctx: Context, config: Config): void {
   const visibleTools = config.allTools ? [...MODE_TOOLS[config.mode]] : MODE_TOOLS[config.mode]
   for (const t of visibleTools) ctx.effect(() => ctx.tools.register(tools[t]()), `nlfm: ${t}`)
 
-  ctx.on('agent/created', ({ agent }) => {
-    if (!isChildAgent(agent)) {
+  ctx.on('agent/created', async ({ agent }) => {
+    const child = isChildAgent(agent)
+    // DSH 0.2.2+ 在 agent/created（step preparation 之前）通过 agent.model.select() 对齐路由并降级子 agent 推理档位
+    const modelApi = (agent as unknown as {
+      model?: {
+        current?: () => { provider?: string; model?: string; reasoningEffort?: string } | undefined
+        select?: (sel: { provider: string; model: string; reasoningEffort?: string }) => void
+      }
+    }).model
+    if (typeof modelApi?.current === 'function' && typeof modelApi?.select === 'function') {
+      try {
+        const cur = modelApi.current()
+        if (cur?.provider && cur?.model) {
+          const aligned = await resolveAlignedRouteIfDefaultOfficialBroken(ctx, agent, cur)
+          const nextProvider = aligned?.provider ?? cur.provider
+          const nextModel = aligned?.model ?? cur.model
+          const baseEffort = config.reasoningEffort || aligned?.reasoningEffort || cur.reasoningEffort || ''
+          const targetEffort = child
+            ? (explicitChildEffort || (baseEffort === 'max' ? 'low' : config.reasoningEffort || cur.reasoningEffort))
+            : (config.reasoningEffort || aligned?.reasoningEffort || cur.reasoningEffort)
+          if (nextProvider !== cur.provider || nextModel !== cur.model || targetEffort !== cur.reasoningEffort) {
+            modelApi.select({
+              provider: nextProvider,
+              model: nextModel,
+              ...(targetEffort ? { reasoningEffort: targetEffort } : {}),
+            })
+          }
+        }
+      } catch {
+        // 路由对齐失败不阻断 agent 创建
+      }
+    }
+
+    if (!child) {
       const deny = [...new Set([...hostTools, ...agent.ctx.tools.schemas(agent).map((t) => t.name).filter((n) => !ours.has(n) && !RESERVED.has(n))])]
       if (config.hideHostTools && deny.length) {
         agent.ctx.effect(() => {

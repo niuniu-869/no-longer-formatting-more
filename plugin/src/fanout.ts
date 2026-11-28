@@ -66,10 +66,12 @@ export interface FanoutOutcome {
   errorRetries?: number
   /** 因为不要了（signal）没起或被撤下的任务下标。 */
   cancelled?: number[]
-  /** 模型服务拒收（认证、内容审核、余额不足）的任务下标：没交、也不重起同一个请求（P15）。 */
+  /** 模型服务拒收（认证、内容审核、余额不足）或宿主契约永久报错的任务下标：没交、也不重起同一个请求（P15）。 */
   rejected?: number[]
   /** 拒收的报错原文（按任务）。 */
   rejections?: Rejection[]
+  /** 确定性环境/沙箱阻断或批次熔断原因（非超时）。 */
+  fatalError?: string
 }
 
 /** 派一批子 agent（agent.ts 用名额池 + workflowEngine.start 实现；测试里换成假的）。 */
@@ -101,13 +103,25 @@ export type RunOne = (round: FanoutRound, task: FanoutTask, budgetMs: number, ho
 export interface ChildFailure { message: string; code?: string; status?: number }
 
 /**
+ * 启动子 agent（started=false）时是否属于确定性环境/沙箱/契约拒启：
+ * 如 Windows 下 ptcRuntime 无沙箱时遇到 workspace-write 策略，重试多少次都一样，应 0 重试并立即熔断。
+ */
+export function isFatalStartError(error: string | undefined): boolean {
+  if (!error) return false
+  return /workflow runtime cannot enforce|workflow execution failed \((?:sandbox-unavailable|worker-exit)\)|SANDBOX_UNAVAILABLE|SANDBOX_PREPARATION_FAILED|SANDBOX_INVALID_TEMP_ROOT|sandbox-local:|windows-acl|SetNamedSecurityInfoW|CreateRestrictedToken|requires the Node TypeScript PTC runtime|no subagent provider registered|PRESET_UNAVAILABLE|SubagentDepthError/i.test(error)
+}
+
+/**
  * 出错分两类（P15）：
- * - 确定的（rejected）：模型服务拒收这个请求（401/403 认证失败、400 INVALID_REQUEST、内容审核“Content Exists Risk”之类）、余额不足（402）。同一个请求重发多少次都一样，
- *   不在同一名额上重起，交给调用方换一种喂法或如实交代。第五次全跑一篇的拆格式子 agent 起了 270 次、交了 0 次，252 次是按网关抖动重起的同一个请求。
+ * - 确定的（auth / quota / rejected / permanent）：模型服务拒收或宿主协议/契约永久报错（如 DSH 0.2.2+ 禁止在 agent/request 改 reasoningEffort）。
+ *   同一个请求重发多少次都一样，不在同一名额上重起，交给调用方换一种喂法或如实交代。
  * - 暂时的（transient）：网关抖动（upstream_error、5xx、429）、超时、模型回的工具参数不是合法 JSON 之类，按 ERROR_BACKOFF 在同一名额上重起。
  */
-export function failureKind(f: ChildFailure | undefined): 'auth' | 'rejected' | 'quota' | 'transient' {
+export function failureKind(f: ChildFailure | undefined): 'auth' | 'rejected' | 'quota' | 'permanent' | 'transient' {
   if (!f) return 'transient'
+  if (/after step preparation fixed|use agent\.model\.select\(\)|workflow runtime cannot enforce|SANDBOX_UNAVAILABLE|PRESET_UNAVAILABLE|SubagentDepthError/i.test(f.message)) {
+    return 'permanent'
+  }
   if (f.status === 401 || f.status === 403 || /^(?:AUTH|MISSING_CREDENTIAL|ACCOUNT_SIGN(?:ED_OUT|_IN_REQUIRED))$/i.test(f.code ?? '') || /invalid api key|missing credential|authentication failed|unauthorized|密钥无效|未配置凭证|登录状态/i.test(f.message)) return 'auth'
   if (f.status === 402 || /^QUOTA$/i.test(f.code ?? '') || /insufficient balance|余额不足/i.test(f.message)) return 'quota'
   if (/content exists risk|content[_ ]?(filter|policy|moderation)|risk control|sensitive|safety|内容(审核|安全|风险)|违规/i.test(f.message)) return 'rejected'
@@ -115,8 +129,8 @@ export function failureKind(f: ChildFailure | undefined): 'auth' | 'rejected' | 
   return 'transient'
 }
 
-/** 被模型服务拒收的一次（按任务记）。 */
-export interface Rejection { index: number; label: string; kind: 'auth' | 'rejected' | 'quota'; message: string; code?: string; status?: number }
+/** 被模型服务拒收或宿主永久阻断的一次（按任务记）。 */
+export interface Rejection { index: number; label: string; kind: 'auth' | 'rejected' | 'quota' | 'permanent'; message: string; code?: string; status?: number }
 
 /** 剩下的不够一个子 agent 起来干点什么，就不起了。 */
 export const MIN_START_MS = 30_000
@@ -161,35 +175,62 @@ export function pooledFanout(pool: SlotPool, runOne: RunOne, opts: { retryMs?: r
       const errors: string[] = []
       let queuedMs = 0
       let errorRetries = 0
-      await Promise.all(tasks.map(async (task, i) => {
-        const q0 = Date.now()
-        const lease = await pool.acquire(o.priority ?? 1, `${round}:${task.id}`)
-        queuedMs += Date.now() - q0
-        let keep = false
-        let errored = 0
-        try {
-          for (let attempt = 0; ; attempt += 1) {
-            if (o.signal?.aborted) {
-              cancelled.push(i)
-              return
-            }
-            const now = Date.now()
-            const until = untilOf()
-            const budget = Math.min(cap, until === undefined ? Number.POSITIVE_INFINITY : until - now)
-            if (budget < MIN_START_MS) {
-              notStarted.push(i)
-              return
-            }
-            const one = await runOne(round, task, budget, hooks, o.signal)
+      let envBlocked = false
+      let fatalError: string | undefined
+      const batchAbort = new AbortController()
+      const onCallerAbort = () => batchAbort.abort(o.signal?.reason)
+      if (o.signal) {
+        if (o.signal.aborted) batchAbort.abort(o.signal.reason)
+        else o.signal.addEventListener('abort', onCallerAbort, { once: true })
+      }
+      const runSignal = tasks.length <= 1 ? o.signal : batchAbort.signal
+      const tripBatch = (reason: string, isEnv: boolean) => {
+        if (!fatalError) fatalError = reason
+        if (isEnv) envBlocked = true
+        if (!batchAbort.signal.aborted) batchAbort.abort(reason)
+      }
+      // 批次级快速失败同指纹熔断：同一批次内若连续 3 次在 3s 内以完全相同的非空错误指纹失败（常见于宿主协议/契约变更），立即熔断防止派生数百僵尸子代理
+      let lastFastFp = ''
+      let fastFailCount = 0
+      const fastFailFingerprint = (msg: string | undefined): string =>
+        (msg ?? '').replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<id>').replace(/\s+/g, ' ').trim().slice(0, 96)
+
+      try {
+        await Promise.all(tasks.map(async (task, i) => {
+          if (batchAbort.signal.aborted) {
+            cancelled.push(i)
+            return
+          }
+          const q0 = Date.now()
+          const lease = await pool.acquire(o.priority ?? 1, `${round}:${task.id}`)
+          queuedMs += Date.now() - q0
+          let keep = false
+          let errored = 0
+          try {
+            for (let attempt = 0; ; attempt += 1) {
+              if (o.signal?.aborted || batchAbort.signal.aborted) {
+                cancelled.push(i)
+                return
+              }
+              const now = Date.now()
+              const until = untilOf()
+              const budget = Math.min(cap, until === undefined ? Number.POSITIVE_INFINITY : until - now)
+              if (budget < MIN_START_MS) {
+                notStarted.push(i)
+                return
+              }
+              const one = await runOne(round, task, budget, hooks, runSignal)
+            const elapsed = Date.now() - now
             if (one.started) {
               runs.push({ task: task.id, label: task.label, ...(one.childId ? { childId: one.childId } : {}), startedAt: one.startedAt ?? now, ...(one.endedAt !== undefined ? { endedAt: one.endedAt } : {}), ...(one.outcome ? { outcome: one.outcome } : {}) })
             }
             if (one.result !== null && one.result !== undefined) {
+              fastFailCount = 0
               results[i] = one.result
               keep = o.keepLane === true
               return
             }
-            if (o.signal?.aborted) {
+            if (o.signal?.aborted || batchAbort.signal.aborted) {
               cancelled.push(i)
               return
             }
@@ -197,14 +238,32 @@ export function pooledFanout(pool: SlotPool, runOne: RunOne, opts: { retryMs?: r
               timedOut.push(i)
               return
             }
-            // 模型服务拒收了这个请求（认证、内容审核、余额不足）：同一个请求重发多少次都一样，不重起，交给调用方如实交代（P15）
+            // 模型服务拒收或宿主永久契约错误：不重试，立即停止（永久契约/环境错误直接熔断整批）
             const kind = one.started && one.outcome === 'failed' ? failureKind(one.failure) : 'transient'
             if (kind !== 'transient') {
               rejected.push(i)
               rejections.push({ index: i, label: task.label, kind, message: one.failure!.message, ...(one.failure!.code ? { code: one.failure!.code } : {}), ...(one.failure!.status !== undefined ? { status: one.failure!.status } : {}) })
-              const kindText = kind === 'auth' ? '认证失败' : kind === 'quota' ? '余额不足' : '拒收'
-              errors.push(`${task.label}：模型服务${kindText}（${one.failure!.message.replace(/\s*\(request_id[^)]*\)/, '')}）`)
+              const cleanMsg = one.failure!.message.replace(/\s*\(request_id[^)]*\)/, '')
+              const kindText = kind === 'auth' ? '认证失败' : kind === 'quota' ? '余额不足' : kind === 'permanent' ? '宿主/契约错误' : '拒收'
+              errors.push(`${task.label}：${kind === 'permanent' ? '' : '模型服务'}${kindText}（${cleanMsg}）`)
+              if (kind === 'permanent') tripBatch(cleanMsg, true)
               return
+            }
+            // 同指纹极速失败熔断（仅当错误带有具体报错信息且耗时 < 3s 时计数，避免误杀正常的空 failure 瞬态退避测试）
+            if (one.started && one.outcome === 'failed') {
+              const fp = fastFailFingerprint(one.failure?.message ?? one.error)
+              if (fp && elapsed < 3_000) {
+                if (fp === lastFastFp) fastFailCount += 1
+                else { lastFastFp = fp; fastFailCount = 1 }
+                if (fastFailCount >= 3 && !/upstream|temporarily|rate.?limit|50[0234]|429|timeout|timed out|network|econn/i.test(fp)) {
+                  rejected.push(i)
+                  const rawMsg = one.failure?.message ?? one.error ?? fp
+                  rejections.push({ index: i, label: task.label, kind: 'permanent', message: rawMsg })
+                  errors.push(`${task.label}：连续快速失败已熔断（${rawMsg}）`)
+                  tripBatch(rawMsg, true)
+                  return
+                }
+              }
             }
             // 对话出错结束（网关、宿主报错）：不是子 agent 不交，等一会儿在同一个名额上再起，预算照样从再起时算、不超过截止
             if (one.started && one.outcome === 'failed' && errored < backoff.maxRetries) {
@@ -224,6 +283,14 @@ export function pooledFanout(pool: SlotPool, runOne: RunOne, opts: { retryMs?: r
               keep = o.keepLane === true
               return
             }
+            // 确定性启动阻断（如 Windows workspace-write 沙箱不兼容）：0 重试，立即熔断整批并透传真实错误
+            if (isFatalStartError(one.error)) {
+              notStarted.push(i)
+              const cleanErr = (one.error ?? '').trim()
+              errors.push(`${task.label}：${cleanErr}`)
+              tripBatch(cleanErr, true)
+              return
+            }
             // 没起来：多半是宿主名额被别处占着，等一会儿再起
             if (attempt >= retryMs.length) {
               notStarted.push(i)
@@ -236,11 +303,15 @@ export function pooledFanout(pool: SlotPool, runOne: RunOne, opts: { retryMs?: r
           lease.release(keep)
         }
       }))
+      } finally {
+        o.signal?.removeEventListener('abort', onCallerAbort)
+      }
       const sort = (xs: number[]) => xs.sort((a, b) => a - b)
       return {
         results,
-        // 没交的有因预算（超时或来不及起）的就记 timeout：交了的照用，没交的由调用方按规则兜底并记下是谁
-        stopReason: timedOut.length || notStarted.length ? 'timeout' : 'completed',
+        // 环境/沙箱确定性阻断记 env_blocked，绝不伪装成 timeout；仅真正超时或槽位未能启动才记 timeout
+        stopReason: envBlocked ? 'env_blocked' : timedOut.length || notStarted.length ? 'timeout' : 'completed',
+        ...(fatalError ? { fatalError } : {}),
         ...(errors.length ? { error: errors.slice(0, 5).join('；') } : {}),
         runs,
         ms: Date.now() - t0,

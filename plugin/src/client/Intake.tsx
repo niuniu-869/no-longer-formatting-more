@@ -188,7 +188,7 @@ export function IntakeView({ mode, draft, profiles, profilesError, errors, busy,
       {error && (
         <div role="alert" className={css.preflightAlert} data-nlfm-intake-error="">
           <p className={css.error}>{error}</p>
-          {(preflightBlock || /密钥|模型|登录|额度/.test(error)) && (onOpenSettings || (preflightBlock?.alternativeRoute && onUseAlternativeRoute) || (preflightBlock?.code === 'TIMEOUT' && onSkipPreflight)) && (
+          {(preflightBlock || /密钥|模型|登录|额度/.test(error)) && preflightBlock?.code !== 'WORKFLOW_SANDBOX_UNSUPPORTED' && (onOpenSettings || (preflightBlock?.alternativeRoute && onUseAlternativeRoute) || (preflightBlock?.code === 'TIMEOUT' && onSkipPreflight)) && (
             <div className={css.preflightActs}>
               {preflightBlock?.code === 'TIMEOUT' && onSkipPreflight && (
                 <button
@@ -462,12 +462,13 @@ async function browserFileSha256(file: Blob): Promise<string | undefined> {
 }
 
 /** 交件区（有状态）：拿着文件，计算哈希防改名同文件碰撞，点开始时上传、记到宿主、替用户发话。 */
-export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset }: {
+export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset, onStarted }: {
   mode: Mode
   sessionId: string
   fileUpload: () => FileUploadLike | undefined
   sessions: () => SessionsLike | undefined
   ensurePreset?: (mode: Mode) => Promise<void>
+  onStarted?: () => void
 }) {
   const [draft, setDraft] = useState<Draft<File & Picked>>({})
   const [errors, setErrors] = useState<{ paper?: string; format?: string }>({})
@@ -640,6 +641,7 @@ export function IntakeDock({ mode, sessionId, fileUpload, sessions, ensurePreset
       const sent = await svc.using(sessionId, { source: 'controllerOperation' }, async (ref) => (await ref.ready).session.prompt(content, 'queue'))
       if (!sent.ok) throw new Error(`没发出去：${sent.error.message}`)
       setBusy('已经交给排版员了')
+      onStarted?.()
     } catch (err) {
       setBusy(undefined)
       setError(err instanceof Error ? err.message : String(err))

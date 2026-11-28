@@ -142,6 +142,10 @@ export function toHonestSummary(
       ...(r.clause ? { clause: r.clause } : {}),
       ...(r.quote ? { quote: r.quote } : {}),
     })),
+    ...(h.notApplicable?.length ? { notApplicableCount: h.notApplicable.length } : {}),
+    ...(h.omittedParts?.length ? { omittedParts: h.omittedParts } : {}),
+    ...(h.referenceNotes?.length ? { referenceNotesCount: h.referenceNotes.length } : {}),
+    ...(h.failedAreas?.length ? { failedAreas: h.failedAreas } : {}),
     line,
   }
 }
@@ -491,11 +495,24 @@ export function apply(ctx: Context, config: Config): void {
       path: `${API_PREFIX}/debug`, methods: ['GET'], requestBody: 'buffered',
       fetch: async () => json({ ok: true, workflowEvents, orphanRuns: bus.orphanRuns, engine: engineUrl() }),
     }), 'nlfm: debug route')
+    let pdfWorkerBytesPromise: Promise<Buffer> | undefined
     c.effect(() => conn.fetch.register({
       path: `${API_PREFIX}/pdf-worker.mjs`, methods: ['GET'], requestBody: 'buffered',
-      fetch: async () => new Response(await readFile(PDF_WORKER), {
-        headers: { 'Content-Type': 'text/javascript', 'Cache-Control': 'private, max-age=86400' },
-      }),
+      fetch: async () => {
+        if (!pdfWorkerBytesPromise) {
+          pdfWorkerBytesPromise = readFile(PDF_WORKER).catch((err) => {
+            pdfWorkerBytesPromise = undefined
+            throw err
+          })
+        }
+        return new Response(new Uint8Array(await pdfWorkerBytesPromise), {
+          headers: {
+            'Content-Type': 'text/javascript; charset=utf-8',
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, max-age=86400',
+          },
+        })
+      },
     }), 'nlfm: pdf worker route')
 
     const sessionOf = (req: Request): string => new URL(req.url).searchParams.get('session') ?? ''
@@ -668,8 +685,15 @@ export function apply(ctx: Context, config: Config): void {
         const session = sessionOf(req)
         const ask = store.get(session)?.asks.find((a) => a.id === body.ask)
         if (!ask || (option !== null && !ask.options.some((o) => o.id === option))) return json({ ok: false, error: '没有这件事，或者没有这个选项' }, 404)
-        const { chosen: _c, ...rest } = ask
-        const state = store.apply(session, { op: 'ask', ask: option === null ? rest : { ...rest, chosen: option } })
+        const { chosen: _c, outcome: _o, ...rest } = ask
+        const isAsyncSearch = body.ask === 'spec-supplement' && option === 'search'
+        const nextAsk =
+          option === null
+            ? rest
+            : isAsyncSearch
+              ? { ...rest, chosen: option, outcome: { status: 'pending' as const, message: '正在联网检索配套模板…', at: Date.now() } }
+              : { ...rest, chosen: option }
+        const state = store.apply(session, { op: 'ask', ask: nextAsk })
         if (body.ask === SEARCH_ASK_ID) {
           const dir = await discoverSessionDir(ctx, store, session)
           if (dir) await markSearchedCandidateConfirmed(dir, option === 'confirm')

@@ -241,10 +241,11 @@ export function applyCoverValues(cover: CoverState | undefined, values: Readonly
 /** 给排版员（模型）看的封面摘要：栏目名和来处，不带值（值是用户的个人信息，不发给模型）。 */
 export function coverForModel(cover: CoverState | undefined) {
   if (!cover) return undefined
-  if (cover.how === 'asIs') return { how: '照原稿的封面排，不按栏目生成' }
+  if (cover.how === 'asIs') return { how: '照原稿的封面排，不按栏目生成', panelEditable: false }
   const by = (from: CoverField['from']) => cover.fields.filter((f) => f.from === from).map((f) => f.label)
   return {
     how: cover.how === 'form' ? '按学校的栏目生成，原稿的封面不照排' : '原稿没有封面，按栏目值和学校模板排',
+    panelEditable: true,
     fields: cover.fields.map((f) => ({ key: f.key, label: f.label, from: f.from })),
     fromPaper: by('paper'),
     filledByUser: by('user'),

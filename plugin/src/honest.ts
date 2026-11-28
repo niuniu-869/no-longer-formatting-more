@@ -28,15 +28,33 @@ export interface ReviewItem {
   quote?: string
 }
 
+/** 文档实际存在性快照（由 stages.ts 从 doc.json / coverState / map 推导；传入时启用文档存在性与降噪门控）。 */
+export interface DocPresence {
+  /** 封面排版模式：asIs 照原稿排时跳过 58 个表单封面子槽位默认值。 */
+  coverHow?: 'form' | 'asIs' | 'meta'
+  /** 成品是否包含带实质正文的声明页：false 时跳过 45 个声明子槽位默认值。 */
+  hasDeclarationBody?: boolean
+  /** 原稿实际包含的元素/部件集合（如 '图'、'表题'、'脚注'、'参考文献'、'中文摘要'、'英文摘要'、'四级标题' 等）。 */
+  presentElements?: ReadonlySet<string> | readonly string[]
+}
+
 export interface Honest {
   /** 按规范或模板（范文）核对通过：目标出自规范或模板，代码量过、对上，排版器用了这一项。 */
   pass: number
-  /** 规范没写、按通行做法排的。 */
+  /** 规范没写、按通行做法排的（启用 docPresence 时仅计本文档实际生效项）。 */
   default: number
   /** 需要你复核的，逐项。 */
   review: ReviewItem[]
   passIds: string[]
   defaultIds: string[]
+  /** 原稿未涉及的元素/部件及未生效默认槽位（绝不误算为 pass）。 */
+  notApplicable?: ReviewItem[]
+  /** 规范要求但原稿缺失的独立学位论文部件名称列表。 */
+  omittedParts?: string[]
+  /** 规范中的纯写作/内容/印刷体例参考（绝不误算为 pass，默认折叠供人工参考）。 */
+  referenceNotes?: ReviewItem[]
+  /** 未拆完或失败的格式部位 id（用于前端区分“未拆解兜底”与“规范未写”）。 */
+  failedAreas?: string[]
   /** 三类各自的说明（交付说明里一句话）。 */
   line: string
 }
@@ -62,6 +80,8 @@ export interface HonestInput {
   pageTable?: readonly { page: number; group?: string; kind?: string; blank?: boolean }[]
   /** 交付前核对检出的问题（其中 owner='source' 的原稿问题同步并入 review 清单供用户查看）。 */
   preflightIssues?: readonly { check: string; where?: 'pdf' | 'word'; what: string; page?: number; pages?: number[]; owner: 'typeset' | 'source' }[]
+  /** 文档存在性快照：提供时启用告警降噪门控（把原稿不存在的元素/部件、纯写作体例与未启用槽位从主告警和通行做法计数中分流）。 */
+  docPresence?: DocPresence
 }
 
 /** 章节/前置后置独立部件：若成品中完全未生成，绝不能说“排了”。 */
@@ -172,6 +192,37 @@ export function classify(input: HonestInput): Honest {
   const review: ReviewItem[] = []
   const passIds: string[] = []
   const defaultIds: string[] = []
+  const notApplicable: ReviewItem[] = []
+  const referenceNotes: ReviewItem[] = []
+  const omittedPartSet = new Set<string>()
+  const referenceSeen = new Set<string>()
+  const addRefNote = (item: ReviewItem) => {
+    const k = `${item.part}|${item.say}`
+    if (referenceSeen.has(k)) return
+    referenceSeen.add(k)
+    referenceNotes.push(item)
+  }
+  const useGate = !input.checkOnly && input.docPresence !== undefined
+  const presentElSet: ReadonlySet<string> | undefined = input.docPresence?.presentElements
+    ? (input.docPresence.presentElements instanceof Set ? input.docPresence.presentElements : new Set(input.docPresence.presentElements))
+    : undefined
+  const isUnusedCoverOrDeclSlot = (part: string): boolean => {
+    if (!useGate) return false
+    if (part === '封面' && input.docPresence?.coverHow === 'asIs') return true
+    if (part === '声明页' && input.docPresence?.hasDeclarationBody === false) return true
+    return false
+  }
+  const isPairMissingElement = (it: FormatItem, r: CheckReport['items'][number] | undefined): boolean => {
+    if (!useGate) return false
+    const why = r?.why ?? ''
+    if (/没有找到同一页上紧挨着的/.test(why)) return true
+    if (it.pair && presentElSet) {
+      for (const side of [it.pair.from, it.pair.to]) {
+        if ((ELEMENT_PARTS.has(side) || SECTION_PARTS.has(side)) && !presentElSet.has(side)) return true
+      }
+    }
+    return false
+  }
   // 没拆出来的规范项占着的位置：同一位置上通行做法那条不算“规范没写”
   const droppedAt = new Set((input.record?.droppedItems ?? []).map((d) => `${d.part}|${d.prop}`))
   // 拆格式拆出了、会话档案里没有的规范和模板项（循环里没并进去）：列进复核，那个位置上的通行做法也不算“规范没写”
@@ -242,13 +293,34 @@ export function classify(input: HonestInput): Honest {
     if (from === 'area') {
       // 通行做法：这个部位没拆完、或规范这一项没拆出来的，不能说“规范没写”
       if (unprovided.has(areaOfPart(it.part)) || droppedAt.has(`${it.part}|${it.prop}`) || missedAt.has(placeOf(it))) continue
+      // 启用文档存在性门控时：原稿不存在的元素/部件、asIs 封面空槽位与无正文声明页槽位不计入 defaultIds（也不算 pass），避免把 46 项生效默认项吹成 228 项
+      if (useGate) {
+        if (isUnusedCoverOrDeclSlot(it.part)) {
+          notApplicable.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '当前版面未启用该模板槽位', pages: [], from: 'area' })
+          continue
+        }
+        const defPresence = partPresence(it, r)
+        if (defPresence === 'missing-section' || defPresence === 'missing-element' || isPairMissingElement(it, r)) {
+          notApplicable.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '原稿未包含该部件或元素，未生效', pages: [], from: 'area' })
+          continue
+        }
+        if (presentElSet && (SECTION_PARTS.has(it.part) || ELEMENT_PARTS.has(it.part)) && !presentElSet.has(it.part) && (!r || r.status === 'unmeasured')) {
+          notApplicable.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '原稿未包含该部件或元素，未生效', pages: [], from: 'area' })
+          continue
+        }
+      }
       if (rejectedAreas.has(areaOfPart(it.part)) && it.prop !== '其他') {
         review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: rejectedWhy, pages: pagesFor(it.part, results.get(it.id), map, input.pageTable), from: 'area' })
         continue
       }
       // 这一位置本身没有规范项，但同一部位同一属性规范写了（写在排版器用不上的小名、级别上）：成品按通行做法排的，要你对照规范看
       if (it.prop !== '其他' && writtenAt.has(`${it.part}|${it.prop}`) && !profile.items.some((x) => x !== it && x.source.kind !== 'default' && placeOf(x) === placeOf(it))) {
-        review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: input.checkOnly ? '规范对这一项有写法（写在检查器用不上的位置上），这一项是按通行做法查的，请对照规范看' : '规范对这一项有写法（写在排版器用不上的位置上），成品按通行做法排的，请对照规范看', pages: pagesFor(it.part, results.get(it.id), map, input.pageTable), from: 'area' })
+        const msg = input.checkOnly ? '规范对这一项有写法（写在检查器用不上的位置上），这一项是按通行做法查的，请对照规范看' : '规范对这一项有写法（写在排版器用不上的位置上），成品按通行做法排的，请对照规范看'
+        if (useGate) {
+          addRefNote({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: msg, pages: pagesFor(it.part, results.get(it.id), map, input.pageTable), from: 'area' })
+        } else {
+          review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: msg, pages: pagesFor(it.part, results.get(it.id), map, input.pageTable), from: 'area' })
+        }
         continue
       }
       if (templateNote && SAMPLE_MEASURABLE.has(`${it.part}|${it.prop}`) && !it.slot && !it.pair && it.level === undefined && !profile.items.some((x) => x !== it && x.source.kind !== 'default' && placeOf(x) === placeOf(it))) {
@@ -265,6 +337,21 @@ export function classify(input: HonestInput): Honest {
       add('同一位置的字体在规范里另有写法（未并进这一版成品），字重随范文实测一并请对照规范复核')
       continue
     }
+    const presence = partPresence(it, r)
+    const missingByPresence =
+      presence === 'missing-section' ||
+      presence === 'missing-element' ||
+      (useGate && presentElSet !== undefined && (SECTION_PARTS.has(it.part) || ELEMENT_PARTS.has(it.part)) && !presentElSet.has(it.part) && (!r || r.status === 'unmeasured'))
+    if (useGate && missingByPresence) {
+      const isSection = presence === 'missing-section' || SECTION_PARTS.has(it.part)
+      if (isSection && it.part !== '封面' && it.part !== '目录') omittedPartSet.add(it.part)
+      notApplicable.push({
+        id: it.id, part: it.part, prop: it.prop, say: sayOf(it),
+        why: isSection ? '原稿或模板没有这一部分内容，未生成' : '成品中没有检出这一元素，未涉及',
+        pages: [], from, ...ref,
+      })
+      continue
+    }
     const refKind = refHeadingOrLabelKind(it)
     if (refKind === 'colon-label') {
       add('规范要求以带冒号的“参考文献：”作为前置标识行，当前按章节标题排版，请对照规范人工核对')
@@ -274,7 +361,6 @@ export function classify(input: HonestInput): Honest {
       add('规范这一项描述的是参考文献标题而非文献条目，未带标题位置标记，请对照规范核对标题版式')
       continue
     }
-    const presence = partPresence(it, r)
     if (presence === 'missing-section' && (!r || r.status === 'unmeasured')) {
       add(input.checkOnly ? '文档中没有检出这一部分内容，无法自动核验，请对照规范核对' : '原稿或模板没有这一部分内容，成品未生成，提交前请对照规范补齐')
       continue
@@ -284,25 +370,42 @@ export function classify(input: HonestInput): Honest {
       continue
     }
     if (presence === 'missing-subitem' && (!r || r.status === 'unmeasured')) {
-      add(
-        it.level !== undefined
-          ? `该部分已生成，但成品中未包含第${it.level}级条目，请对照规范核对`
-          : '该部分已生成，但未检出这一细分项，请对照规范核对',
-      )
+      if (useGate) {
+        notApplicable.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '成品未包含这一细分层级，未涉及', pages: [], from, ...ref })
+      } else {
+        add(
+          it.level !== undefined
+            ? `该部分已生成，但成品中未包含第${it.level}级条目，请对照规范核对`
+            : '该部分已生成，但未检出这一细分项，请对照规范核对',
+        )
+      }
       continue
     }
     if (it.prop === '其他' && (!r || r.status === 'unmeasured' || (typesetKnown && used && !used.has(it.id)))) {
-      add('属于内容或体例要求，代码无法自动核验，请人工核对')
+      if (useGate) addRefNote({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '属于内容或体例要求，代码无法自动核验，供人工参考', pages: pages(), from, ...ref })
+      else add('属于内容或体例要求，代码无法自动核验，请人工核对')
       continue
     }
-    if (typesetKnown && used && !used.has(it.id)) { add('排版器用不上这一项（排版器不认它写的位置），成品里没照它排'); continue }
+    if (typesetKnown && used && !used.has(it.id)) {
+      if (useGate && (CONTENT_PROPS.has(it.prop) || it.part === '封面' || it.part === '题目' || it.part === '声明页' || it.part === '目录' || it.part === '表格' || it.part === '正文')) {
+        addRefNote({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '规范另有细则或印刷体例（引擎不直接驱动该位置），供人工参考', pages: pages(), from, ...ref })
+      } else {
+        add('排版器用不上这一项（排版器不认它写的位置），成品里没照它排')
+      }
+      continue
+    }
     const rm = remeasured.get(it.id)
     if (from === 'template' && rm?.status === 'unverified') { add(`模板上量的数，代码没法在同一页同一行复核（${rm.why ?? '没写行号'}）`); continue }
     // 认不出范文正文时按版面统计量的版心边界（formatting.ts 的 measureFrame）：数是估的，不算按模板核对通过
     if (it.source.kind === 'sample' && String(it.source.measured ?? '').startsWith(FRAME_MEASURED)) { add('范文的正文没认出来，版心边界是按满行统计量的，成品照这个排了，请对照范文核对'); continue }
     if (!r || r.status === 'unmeasured') {
+      if (isPairMissingElement(it, r)) {
+        notApplicable.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '文档中未出现该相邻元素组合，未涉及', pages: [], from, ...ref })
+        continue
+      }
       if (CONTENT_PROPS.has(it.prop) || /内容性的规则|位置照原稿/.test(r?.why ?? '')) {
-        add('属于内容或体例要求，代码无法自动核验，请人工核对')
+        if (useGate) addRefNote({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '属于内容或体例要求，代码无法自动核验，供人工参考', pages: pages(), from, ...ref })
+        else add('属于内容或体例要求，代码无法自动核验，请人工核对')
       } else {
         const detail = r?.why ? `（${r.why.slice(0, 60)}）` : ''
         add(input.checkOnly ? `检查器暂量不到这一项${detail}，请人工核对` : `已按该样式排版，检查器暂量不到这一项${detail}，请人工核对`)
@@ -350,10 +453,21 @@ export function classify(input: HonestInput): Honest {
     review.push({ ...mapped, why: si.what, pages: siPages, from: 'spec' })
   }
   if (input.engineReview?.length) {
+    // 若 preflight 已汇总报告非正式表情符号（⚠❌等），同源的单个表情缺字（含 U+FE0F 变体选择符）不再重复展开成多条 review
+    const hasEmojiPreflight = review.some((x) => x.say.includes('原稿非正式表情或符号') || /残留非正式表情/.test(x.why))
     const groupedEr = new Map<string, { where: string; what: string; pages: Set<number> }>()
     for (const er of input.engineReview) {
       const what = er.what.trim()
       if (!what) continue
+      if (hasEmojiPreflight && /(?:排成了|用占位字)[“「]〓[”」]/.test(what)) {
+        const mChar = /U\+([0-9A-F]{4,6})/i.exec(what)
+        if (mChar) {
+          const cp = Number.parseInt(mChar[1]!, 16)
+          if (cp === 0xfe0f || cp === 0xfe0e || (cp >= 0x2600 && cp <= 0x27bf) || (cp >= 0x1f300 && cp <= 0x1faff)) {
+            continue
+          }
+        }
+      }
       const key = `${er.where.trim()}|${what}`
       let g = groupedEr.get(key)
       if (!g) {
@@ -370,6 +484,10 @@ export function classify(input: HonestInput): Honest {
     }
   }
   for (const d of input.record?.droppedItems ?? []) {
+    if (useGate && /已经在别的格式项里写过/.test(d.why)) {
+      addRefNote({ id: d.id, part: d.part, prop: d.prop, say: `${partName(d.part)}：${d.say}`, why: `已在其他格式项里覆盖（${d.why.slice(0, 80)}）`, pages: [], from: 'spec', ...(d.clause ? { clause: d.clause } : {}), ...(d.quote ? { quote: d.quote } : {}) })
+      continue
+    }
     review.push({ id: d.id, part: d.part, prop: d.prop, say: `${partName(d.part)}：${d.say}`, why: `规范写了，没拆出来（${d.why.slice(0, 80)}），按通行做法排的`, pages: pagesFor(d.part, undefined, map, input.pageTable), from: 'spec', ...(d.clause ? { clause: d.clause } : {}), ...(d.quote ? { quote: d.quote } : {}) })
   }
   for (const it of missed) {
@@ -385,14 +503,37 @@ export function classify(input: HonestInput): Honest {
     const area = input.record?.areas?.find((x) => x.id === a)
     review.push({ part: a, prop: '全部', say: `「${area?.label ?? a}」`, why: `${area?.why ?? '模型服务拒收了规范里这个部位的文字，没有拆'}；按范文实测和通行做法排的，请对照规范看`, pages: [], from: 'area' })
   }
+  const failedAreas = [...unprovided]
   for (const a of unprovided) {
     const area = input.record?.areas?.find((x) => x.id === a)
     const parts = new Set(profile.items.filter((it) => areaOfPart(it.part) === a).map((it) => it.part))
     const pages = [...new Set([...parts].flatMap((p) => pagesFor(p, undefined, map, input.pageTable)))].sort((x, y) => x - y).slice(0, 12)
     review.push({ part: a, prop: '全部', say: `「${area?.label ?? a}」`, why: `这个部位规范没拆完（${area?.why ?? '没交'}），按${'范文实测和'}通行做法排的，请对照规范看`, pages, from: 'area' })
   }
+  const omittedParts = [...omittedPartSet]
+  if (useGate && omittedParts.length > 0) {
+    review.push({
+      part: '全文',
+      prop: '其他',
+      say: `原稿暂缺规范涉及的 ${omittedParts.length} 个独立部件`,
+      why: `原稿未包含：${omittedParts.join('、')}；如作为正式学位论文提交请按学校规范补齐，若仅为汇报/正文草稿可忽略`,
+      pages: [],
+      from: 'spec',
+    })
+  }
   const line = `按规范或模板核对通过 ${passIds.length} 项；规范没写、按通行做法排 ${defaultIds.length} 项；需要你复核 ${review.length} 项`
-  return { pass: passIds.length, default: defaultIds.length, review, passIds, defaultIds, line }
+  return {
+    pass: passIds.length,
+    default: defaultIds.length,
+    review,
+    passIds,
+    defaultIds,
+    ...(notApplicable.length ? { notApplicable } : {}),
+    ...(omittedParts.length ? { omittedParts } : {}),
+    ...(referenceNotes.length ? { referenceNotes } : {}),
+    ...(failedAreas.length ? { failedAreas } : {}),
+    line,
+  }
 }
 
 /** 交付说明里“需要你复核”的几行（说法、为什么、第几页）。 */

@@ -155,6 +155,16 @@ export function declLook(profile: Profile, key: DeclKey | undefined, kind: DeclK
   }
 }
 
+/** 声明模板是否包含实质正文段落（排除规范仅写声明标题 T| 而未随附正文的空壳模板）。 */
+export function hasDeclarationBody(paras: readonly DeclPara[] | undefined): boolean {
+  if (!paras?.length) return false
+  const bodyChars = paras
+    .filter((p) => p.kind !== 'T')
+    .map((p) => normText(inlineText(p.content)))
+    .join('').length
+  return bodyChars >= 8
+}
+
 /** 档案里某一份声明的模板文字。 */
 export function declTemplate(profile: Profile, key: DeclKey): DeclPara[] | undefined {
   const v = findItem(profile, '声明页', '内容', { slot: key })?.value

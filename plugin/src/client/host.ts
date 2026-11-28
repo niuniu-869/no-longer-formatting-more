@@ -124,10 +124,85 @@ export function syncPanelRootTopOffset(
   }
 }
 
+/** 窗口够宽才自动打开右侧面板；窄屏上右栏会盖住整个对话，改由顶栏显眼按钮打开。 */
+export const AUTO_OPEN_MIN_WIDTH = 900
+
+const pendingAutoOpenSessions = new Set<string>()
+
+/** 标记该会话刚由交件区发起，跨越 IntakeDock 卸载窗口后由顶栏/壳层补开右侧面板。 */
+export function markSessionAutoOpen(sessionId: string): void {
+  if (sessionId) pendingAutoOpenSessions.add(sessionId)
+}
+
+/** 取出并消费该会话的待自动打开标记。 */
+export function consumeSessionAutoOpen(sessionId: string): boolean {
+  return pendingAutoOpenSessions.delete(sessionId)
+}
+
+/** 打开并确保展开右侧排版面板（兼容侧栏收起态）。 */
+export function openPanelTab(sidebar: SidebarRight | undefined, kind: string): boolean {
+  if (!sidebar) return false
+  try {
+    sidebar.openTab(kind)
+    if (sidebar.isExpanded && !sidebar.isExpanded()) sidebar.toggleExpanded?.()
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 宽屏下带短延迟重试地自动打开右侧面板，避免会话尚未上屏或 IntakeDock 卸载竞态吞掉 openTab。 */
+export function scheduleAutoOpenPanel(
+  sidebar: () => SidebarRight | undefined,
+  kind: string,
+  win: { innerWidth: number } | undefined = typeof window !== 'undefined' ? window : undefined,
+): () => void {
+  if (!win || win.innerWidth < AUTO_OPEN_MIN_WIDTH) return () => {}
+  const timers: ReturnType<typeof setTimeout>[] = []
+  const attempt = () => {
+    const sb = sidebar()
+    if (!sb) return
+    openPanelTab(sb, kind)
+  }
+  attempt()
+  if (typeof setTimeout === 'function') {
+    for (const ms of [150, 500]) {
+      timers.push(
+        setTimeout(() => {
+          const sb = sidebar()
+          if (!sb) return
+          if (sb.isExpanded?.()) return
+          openPanelTab(sb, kind)
+        }, ms),
+      )
+    }
+  }
+  return () => {
+    for (const t of timers) clearTimeout(t)
+  }
+}
+
+/** 识别宿主顶栏的「N个子智能体」触发按钮（同时兼容旧版 aria-haspopup="tree" 与 DSH 0.2.2-rc.5 的 aria-haspopup="dialog"）。 */
+export function findSubagentTrigger(target: Element | null | undefined): Element | null {
+  if (!target?.closest) return null
+  const treeBtn = target.closest('button[aria-haspopup="tree"]')
+  if (treeBtn) return treeBtn
+  const dialogBtn = target.closest('button[aria-haspopup="dialog"]')
+  if (dialogBtn && isSubagentDialogButton(dialogBtn)) return dialogBtn
+  return null
+}
+
+function isSubagentDialogButton(el: Element): boolean {
+  const label = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`.trim()
+  if (/子智能体|subagent/i.test(label)) return true
+  if (el.closest?.('[class*="_lineage"], [class*="_subagent"]')) return true
+  return false
+}
+
 export function clearSubagentUserOpenMarks(doc: Document | undefined = typeof document !== 'undefined' ? document : undefined): void {
   if (!doc) return
   doc.body?.removeAttribute?.('data-nlfm-subagent-open')
-  const marked = doc.querySelectorAll?.('button[aria-haspopup="tree"][data-nlfm-user-opened], button[aria-haspopup="tree"][data-nlfm-subagent-open]') ?? []
+  const marked = doc.querySelectorAll?.('button[data-nlfm-user-opened], button[data-nlfm-subagent-open]') ?? []
   for (const el of Array.from(marked)) {
     el.removeAttribute?.('data-nlfm-user-opened')
     el.removeAttribute?.('data-nlfm-subagent-open')
@@ -141,7 +216,9 @@ export function clearSubagentUserOpenMarks(doc: Document | undefined = typeof do
 export function dismissSubagentPopovers(doc: Document | undefined = typeof document !== 'undefined' ? document : undefined): boolean {
   if (!doc?.body) return false
   clearSubagentUserOpenMarks(doc)
-  const expandedTrigger = Array.from(doc.querySelectorAll('button[aria-haspopup="tree"][aria-expanded="true"]')).find(isElementVisible)
+  const expandedTrigger = Array.from(
+    doc.querySelectorAll('button[aria-haspopup="tree"][aria-expanded="true"], button[aria-haspopup="dialog"][aria-expanded="true"]'),
+  ).find((btn) => (btn.getAttribute('aria-haspopup') === 'tree' || isSubagentDialogButton(btn)) && isElementVisible(btn))
   if (!expandedTrigger) return false
   try {
     const ev = typeof PointerEvent === 'function'
@@ -163,7 +240,7 @@ export function dismissSubagentPopovers(doc: Document | undefined = typeof docum
 export function hasOpenBlockingOverlay(doc: Document | undefined = typeof document !== 'undefined' ? document : undefined): boolean {
   if (!doc) return false
   const candidates = doc.querySelectorAll(
-    '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], button[aria-haspopup="tree"][aria-expanded="true"][data-nlfm-user-opened="1"]',
+    '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], button[aria-haspopup="tree"][aria-expanded="true"][data-nlfm-user-opened="1"], button[aria-haspopup="dialog"][aria-expanded="true"][data-nlfm-user-opened="1"]',
   )
   return Array.from(candidates).some(isElementVisible)
 }

@@ -11,9 +11,9 @@ import { type Mode, modeOfPreset, type ProgressEvent, type SessionState, type Up
 import { receive } from '../state.ts'
 import { createModeDoors, HeroSeat, PANEL_KIND } from './HeroModes.tsx'
 import {
-  clearSubagentUserOpenMarks, type ClientContext, collapseExpandedLeftSidebarOnNarrow, dismissSubagentPopovers,
-  type FileUploadLike, hasOpenBlockingOverlay, notifyPanelVisibility, type SessionsLike, type SidebarRight,
-  triggerHostNewSession, type UseSessions,
+  clearSubagentUserOpenMarks, type ClientContext, collapseExpandedLeftSidebarOnNarrow, consumeSessionAutoOpen,
+  dismissSubagentPopovers, type FileUploadLike, findSubagentTrigger, hasOpenBlockingOverlay, notifyPanelVisibility,
+  scheduleAutoOpenPanel, type SessionsLike, type SidebarRight, triggerHostNewSession, type UseSessions,
 } from './host.ts'
 import { createPanel, sayToSession } from './Panel.tsx'
 import css from './Panel.module.css'
@@ -141,7 +141,7 @@ export function installSubagentPopoverGuard(
 
   const onHover = (e: Event) => {
     const t = e.target as Element | null
-    const trigger = t?.closest?.('button[aria-haspopup="tree"]')
+    const trigger = findSubagentTrigger(t)
     if (trigger && doc.body.getAttribute('data-nlfm-subagent-open') !== '1') {
       e.stopPropagation()
     }
@@ -149,7 +149,7 @@ export function installSubagentPopoverGuard(
 
   const onClickCapture = (e: MouseEvent) => {
     const t = e.target as Element | null
-    const trigger = t?.closest?.('button[aria-haspopup="tree"]')
+    const trigger = findSubagentTrigger(t)
     if (trigger) {
       const wasUserOpen =
         doc.body.getAttribute('data-nlfm-subagent-open') === '1' &&
@@ -166,9 +166,9 @@ export function installSubagentPopoverGuard(
       }
       return
     }
-    // 点击在浮层 portal（body > div:not(#root) 内的 [role="tree"] 菜单）内部时保留，否则关闭
+    // 点击在浮层 portal（body > div:not(#root) 内的 [role="tree"] 或 [role="dialog"] 菜单）内部时保留，否则关闭
     if (doc.body.getAttribute('data-nlfm-subagent-open') === '1') {
-      const inPortalMenu = Boolean(t?.closest?.('[role="tree"]') && !t?.closest?.('#root'))
+      const inPortalMenu = Boolean((t?.closest?.('[role="tree"]') || t?.closest?.('[role="dialog"]')) && !t?.closest?.('#root'))
       if (!inPortalMenu) {
         dismissSubagentPopovers(doc)
       }
@@ -279,6 +279,13 @@ export function createHeaderActions(sidebar: () => SidebarRight | undefined, ses
       collapseExpandedLeftSidebarOnNarrow(document)
       return installSubagentPopoverGuard(document)
     }, [sessionId, mode])
+
+    // 交件区发出首条消息后可能瞬间卸载：在常驻顶栏兜底消费自动打开标记，确保宽屏必开右侧「排版」面板
+    useEffect(() => {
+      if (!sessionId || !mode) return undefined
+      if (!consumeSessionAutoOpen(sessionId)) return undefined
+      return scheduleAutoOpenPanel(sidebar, PANEL_KIND)
+    }, [sessionId, mode, running])
 
     useEffect(() => {
       if (!sessionId || !mode || typeof document === 'undefined') return undefined

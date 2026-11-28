@@ -18,7 +18,7 @@ import { type CheckReport, type Doc, type Engine, engine, engineRoot, ensureSess
 import { checkSection, type Disagreement, disagreements, excerpt, idsInProblems, provisional, rawText, reworkPrompt, type Section, sectionPrompt, sectionSchema, splitSections } from './labeling.ts'
 import { freshRound, roundText } from './rounds.ts'
 import { dropShadowedDefaults, fillMissing, geometryProblems, itemLine, layoutProblem, numberingRepair, profileDiff, relatedItems, repairGeometry, repairLayout, substituteMissingFonts, tidyFontNames, wordScriptSize } from './buildfix.ts'
-import { AREAS, areaOfPart, areaPrompt, areaSchema, type Conflict, conflictAsk, dedupeAsks, deriveCheck, type Flat, measureSample, mergeAndCheckWithDefaults, numberSpec, sampleItems, statsText, type Unsure, unsureAsk, wordingProblem } from './formatting.ts'
+import { AREAS, areaOfPart, areaPrompt, areaSchema, type Conflict, conflictAsk, dedupeAsks, deriveCheck, type Flat, isActionableUnsure, measureSample, mergeAndCheckWithDefaults, numberSpec, sampleItems, statsText, type Unsure, unsureAsk, wordingProblem } from './formatting.ts'
 import { applyCoverValues, coverForModel, coverState, mergeCoverFile, readCoverFile, titleCandidate, titleFromFirstChapterHeading } from './cover.ts'
 import { applyQuickFixToState, mergeQuickFixFile, type QuickFixPatch, readQuickFixFile } from './quickfix.ts'
 import type { GroupId } from './groups.ts'
@@ -31,7 +31,7 @@ import { auditWordRunInHeadings, type DocxSection, judgeParagraphStyles, judgeSe
 import { coverGuard } from './coverguard.ts'
 import { fixFontFamilies, fontFixText, sanitizeCustomCssUnits, sanitizeCustomHtmlUnits } from './cssfonts.ts'
 import { type Preflight, preflight } from './preflight.ts'
-import { classify, type Honest, reviewLines } from './honest.ts'
+import { classify, type DocPresence, type Honest, reviewLines } from './honest.ts'
 import { docxSpecText, fileSha, type FormatFileRecord, htmlText } from './inputs.ts'
 import { applyUserEditsFile, userEditsDigest } from './useredit.ts'
 import { type EngineLeftOut, leftOutBlocks, leftOutForModel, missedNotes, noQuotes, panelWarnings, reviewForModel, reviewNotes } from './notes.ts'
@@ -441,6 +441,15 @@ async function noteFanout(w: Work, step: AgentStep, tasks: readonly FanoutTask[]
     }
     if (w.slots) all.slots = w.slots()
   })
+  if (out.stopReason === 'env_blocked' || out.fatalError) {
+    const why = out.fatalError ?? out.error ?? '当前环境/权限模式无法启动工作流子代理'
+    const isSandbox = /workflow runtime cannot enforce|SANDBOX_UNAVAILABLE/i.test(why)
+    const line = isSandbox
+      ? `${STEP_NAMES[step]}受阻：当前权限模式不允许 Windows 工作流启动子代理，请切换到「完全权限」后重试`
+      : `${STEP_NAMES[step]}受阻：${why}`
+    w.state.apply({ op: 'set', fields: { timeouts: [...(w.state.get().timeouts ?? []), line], error: line } })
+    return
+  }
   const missing = [...s.timedOut, ...s.notStarted]
   if (missing.length) {
     const line = `${STEP_NAMES[step]}：${missing.join('、')} 在预算内没交，这几处按代码的结果`
@@ -486,6 +495,7 @@ async function fanOnce(w: Work, step: AgentStep, round: Parameters<Fanout['run']
   // 准备段：等拆格式先排进名额池
   const out = await w.fanout.run(round, tasks, undefined, opts)
   await noteFanout(w, step, tasks, out, false)
+  if (out.stopReason === 'env_blocked' || out.fatalError) return out
   const s = splitOutcome(tasks, out)
   const failed = new Set(s.failed)
   const missing = tasks.flatMap((t, i) => (failed.has(t.label) ? [i] : []))
@@ -588,11 +598,12 @@ function setAsks(w: Work, prefix: string, asks: Ask[]): void {
 }
 
 const OPTIONAL_ASK_PARTS: ReadonlySet<string> = new Set([
-  '附录', '成果清单', '符号说明', '图表清单', '英文目录',
+  '附录', '成果清单', '符号说明', '图表清单', '英文目录', '致谢', '书脊',
+  '中文摘要', '英文摘要', '关键词', '参考文献', '引用标注', '声明页',
   '公式', '脚注', '表格', '表题', '表内文字', '表注', '图', '图题', '图注', '四级标题',
 ])
 
-/** 按论文实际含有的部位过滤要用户定的格式分歧（原稿没有附录、成果清单、公式、英文目录等部位时不打扰用户，P17a 第 15 项）。 */
+/** 按论文实际含有的部位及可执行性过滤要用户定的格式分歧（原稿没有对应部位、或物理印刷/纯套话伪选项时不打扰用户）。 */
 export async function pruneIrrelevantAsks(w: Work): Promise<void> {
   const cur = w.state.get().asks
   if (!cur.some((a) => a.id.startsWith('fmt-') || a.id.startsWith('unsure-'))) return
@@ -611,6 +622,14 @@ export async function pruneIrrelevantAsks(w: Work): Promise<void> {
       switch (part) {
         case '附录': return doc.parts.some((p) => p.kind === 'appendix')
         case '成果清单': return doc.parts.some((p) => p.kind === 'achievements')
+        case '致谢': return doc.parts.some((p) => p.kind === 'acknowledgements')
+        case '书脊': return false
+        case '中文摘要': return doc.parts.some((p) => p.kind === 'abstract-zh')
+        case '英文摘要': return doc.parts.some((p) => p.kind === 'abstract-en')
+        case '关键词': return doc.parts.some((p) => p.blocks.some((b) => b.kind === 'keywords'))
+        case '参考文献': return doc.parts.some((p) => p.kind === 'references')
+        case '引用标注': return doc.parts.some((p) => p.blocks.some((b) => 'content' in b && Array.isArray(b.content) && b.content.some((x) => x.t === 'cite')))
+        case '声明页': return doc.parts.some((p) => p.kind === 'declaration')
         case '符号说明': return doc.parts.some((p) => (p.kind as string) === 'symbols' || (p.kind as string) === 'nomenclature')
         case '图表清单': return doc.parts.some((p) => (p.kind as string) === 'figures-list' || (p.kind as string) === 'tables-list')
         case '英文目录': return doc.parts.some((p) => p.kind === 'toc-en')
@@ -631,6 +650,14 @@ export async function pruneIrrelevantAsks(w: Work): Promise<void> {
     switch (part) {
       case '附录': return (sections ?? []).some((s) => s.kind === 'appendix') || rs.some((b) => /^附\s*录|^appendix\b/i.test(rawText(b).trim()))
       case '成果清单': return rs.some((b) => /攻读.*期间|科研成果|学术成果|发表论文/.test(rawText(b).trim()))
+      case '致谢': return (sections ?? []).some((s) => s.kind === 'back' && /致\s*谢/.test(s.title)) || rs.some((b) => /^致\s*谢$/.test(rawText(b).trim()))
+      case '书脊': return false
+      case '中文摘要': return (sections ?? []).some((s) => s.kind === 'abstract' && !/abstract|英文/i.test(s.title)) || rs.some((b) => /^(?:中文)?摘\s*要$/.test(rawText(b).trim()))
+      case '英文摘要': return (sections ?? []).some((s) => s.kind === 'abstract' && /abstract|英文/i.test(s.title)) || rs.some((b) => /^abstract$/i.test(rawText(b).trim()))
+      case '关键词': return rs.some((b) => /^(?:关键词|key\s*words?)[：:]/i.test(rawText(b).trim()))
+      case '参考文献': return (sections ?? []).some((s) => s.kind === 'references') || rs.some((b) => /^(?:参考文献|references)[：:]?$/i.test(rawText(b).trim()))
+      case '引用标注': return rs.some((b) => (b.content ?? []).some((x) => x.t === 'cite'))
+      case '声明页': return (sections ?? []).some((s) => s.kind === 'front' && /声明|授权/.test(s.title)) || rs.some((b) => /原创性声明|独创性声明|使用授权/.test(rawText(b).trim()))
       case '符号说明': return rs.some((b) => /^(?:主要)?符号说明|^缩略语/.test(rawText(b).trim()))
       case '图表清单': return rs.some((b) => /^(?:图表|插图|附表)(?:清单|目录)/.test(rawText(b).trim()))
       case '英文目录': return rs.some((b) => /^(?:table\s+of\s+contents|contents)$/i.test(rawText(b).trim()))
@@ -660,7 +687,16 @@ export async function pruneIrrelevantAsks(w: Work): Promise<void> {
     return undefined
   }
 
+  const isActionableAsk = (a: Ask): boolean => {
+    if (!a.id.startsWith('unsure-')) return true
+    const id = a.id.slice(7)
+    const u = rec?.unsure?.find((x) => x.id === id)
+    if (u && !isActionableUnsure(u)) return false
+    return true
+  }
+
   const filtered = cur.filter((a) => {
+    if (!isActionableAsk(a)) return false
     const p = partOfAsk(a)
     return !p || hasPart(p)
   })
@@ -1227,7 +1263,7 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
       w.state.apply({ op: 'set', fields: { profile: { id: cached.profile.id, name: cached.profile.name, items: cached.profile.items } } })
       setRounds(w, (r) => (r.id === 'format' ? { ...r, status: 'skipped', endedAt: Date.now(), about: `${r.about}；复用了缓存` } : r.id === 'verify' ? { ...r, ...roundText('verify', cached.profile.items.length) } : r))
       setAsks(w, 'fmt-', dedupeAsks((cached.record.conflicts ?? []).map(conflictAsk)))
-      setAsks(w, 'unsure-', dedupeAsks((cached.record.unsure ?? []).filter((u) => u.alt).map(unsureAsk)))
+      setAsks(w, 'unsure-', dedupeAsks((cached.record.unsure ?? []).filter(isActionableUnsure).map(unsureAsk)))
       syncDanglingSpecAsk(cachedDangling)
       await pruneIrrelevantAsks(w)
       return { profile: cached.profile.id, name: cached.profile.name, items: cached.profile.items.length, sources: cached.record.sources ?? {}, round1: 'reused' as const, reusedCache: true, cacheKey, reworks: 0, ok: true, unprovidedAreas: cached.record.unprovidedAreas ?? [], ms: Date.now() - t0, summary: `复用了缓存：共 ${cached.profile.items.length} 项格式。` }
@@ -1525,6 +1561,12 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
         if (formatDir) await fs.writeFile(path.join(formatDir, `${u.key}.json`), `${JSON.stringify(v ?? { items: [], fallback: (out.timedOut?.length || out.notStarted?.length) ? '预算内没交' : '没交' }, null, 2)}\n`)
         if (v === null || v === undefined) {
           if (out.cancelled?.length) { log.why = cancelWhy || '撤下了'; log.problems.push([`第 ${attempt} 次${log.why}`]); break }
+          if (out.stopReason === 'env_blocked' || out.fatalError) {
+            const envWhy = out.fatalError ?? out.error ?? '当前环境或权限模式无法启动工作流子代理'
+            log.why = `环境受阻未能启动（${envWhy}）`
+            log.problems.push([`第 ${attempt} 次${log.why}`])
+            break
+          }
           // 模型服务拒收了这个请求（内容审核）：同一个请求不重发。排查出被拒的段（各份共用一次排查），拿掉再交；
           // 还拒收就只交跟这一份有关的段（evidence.ts 的部位关键词表），再拒就不拆了，记“只因拒收没拆”（交付时列进“需要你复核”）
           if (out.rejected?.length) {
@@ -1703,7 +1745,7 @@ export async function draftFormat(w: Work, opts: { spec?: string; sample?: strin
     if (!background) w.state.apply({ op: 'set', fields: { profile: { id: profile.id, name: profile.name, items: profile.items } } })
     setRounds(w, (r) => (r.id === 'format' ? { ...r, status: 'done', endedAt: Date.now() } : r.id === 'verify' ? { ...r, ...roundText('verify', profile.items.length) } : r))
     setAsks(w, 'fmt-', dedupeAsks(merged.conflicts.map(conflictAsk)))
-    setAsks(w, 'unsure-', dedupeAsks(merged.unsure.filter((u) => u.alt).map(unsureAsk)))
+    setAsks(w, 'unsure-', dedupeAsks(merged.unsure.filter(isActionableUnsure).map(unsureAsk)))
     syncDanglingSpecAsk(danglingRefs)
     await pruneIrrelevantAsks(w)
     const notes = merged.unsure.filter((u) => !u.alt)
@@ -2377,6 +2419,60 @@ export async function honestOf(w: Work, opts: { checkOnly?: boolean } = {}): Pro
   const notMerged = merges.flatMap((m) => (m.rejectedItems ?? []).map((x) => ({ ...x, why: x.why ?? m.why ?? '重排没收' })))
   const formatProfile = await load<Profile>(w, FILES.formatProfile)
   const engineReview = opts.checkOnly ? undefined : w.state.get().output?.review
+  const docForPresence = opts.checkOnly ? undefined : ((await load<Doc>(w, FILES.docTypeset)) ?? (await load<Doc>(w, FILES.doc)))
+  const docPresence: DocPresence | undefined = (() => {
+    if (opts.checkOnly || !docForPresence) return undefined
+    const present = new Set<string>()
+    for (const p of docForPresence.parts) {
+      if (p.kind === 'cover') present.add('封面')
+      else if (p.kind === 'declaration') present.add('声明页')
+      else if (p.kind === 'abstract-zh') present.add('中文摘要')
+      else if (p.kind === 'abstract-en') present.add('英文摘要')
+      else if (p.kind === 'toc') present.add('目录')
+      else if (p.kind === 'toc-en') present.add('英文目录')
+      else if (p.kind === 'references') present.add('参考文献')
+      else if (p.kind === 'acknowledgements') present.add('致谢')
+      else if (p.kind === 'appendix') present.add('附录')
+      else if (p.kind === 'achievements') present.add('成果清单')
+      if (p.footnotes.length > 0) present.add('脚注')
+      for (const b of p.blocks) {
+        if (b.kind === 'heading') {
+          if (b.level === 1) present.add('一级标题')
+          else if (b.level === 2) present.add('二级标题')
+          else if (b.level === 3) present.add('三级标题')
+          else if (b.level === 4) present.add('四级标题')
+        } else if (b.kind === 'table') {
+          present.add('表格')
+          present.add('表内文字')
+          if (b.caption) present.add('表题')
+          if (b.notes.length > 0) present.add('表注')
+        } else if (b.kind === 'figure') {
+          present.add('图')
+          if (b.caption) present.add('图题')
+          if (b.notes.length > 0) present.add('图注')
+        } else if (b.kind === 'equation') {
+          present.add('公式')
+        } else if (b.kind === 'keywords') {
+          present.add('关键词')
+        } else if (b.kind === 'paragraph') {
+          if (b.role === 'table-caption') present.add('表题')
+          else if (b.role === 'figure-caption') present.add('图题')
+          if (b.content.some((x) => x.t === 'cite')) present.add('引用标注')
+        }
+      }
+    }
+    const pageKinds = new Set((map?.pages ?? []).filter((pg) => !pg.blank && pg.kind).map((pg) => pg.kind!))
+    if (pageKinds.has('toc')) present.add('目录')
+    if (pageKinds.has('toc-en')) present.add('英文目录')
+    if (pageKinds.has('declaration')) present.add('声明页')
+    const coverHow = w.state.get().cover?.how
+    const hasDeclarationBody = pageKinds.has('declaration') || docForPresence.parts.some((p) => p.kind === 'declaration' && p.blocks.length > 1)
+    return {
+      ...(coverHow ? { coverHow } : {}),
+      hasDeclarationBody,
+      presentElements: present,
+    }
+  })()
   const hRaw = classify({
     profile, report,
     ...(use ? { use } : {}),
@@ -2388,6 +2484,7 @@ export async function honestOf(w: Work, opts: { checkOnly?: boolean } = {}): Pro
     ...(notMerged.length ? { notMerged } : {}),
     ...(formatProfile ? { formatProfile: formatProfile.items } : {}),
     ...(engineReview?.length ? { engineReview } : {}),
+    ...(docPresence ? { docPresence } : {}),
   })
   const isCheck = opts.checkOnly === true || w.mode === 'check'
   const h: Honest = isCheck
@@ -2398,7 +2495,19 @@ export async function honestOf(w: Work, opts: { checkOnly?: boolean } = {}): Pro
   if (curOut) {
     w.state.apply({
       op: 'output',
-      output: { ...curOut, honest: { pass: h.pass, default: h.default, review: h.review, line: h.line } },
+      output: {
+        ...curOut,
+        honest: {
+          pass: h.pass,
+          default: h.default,
+          review: h.review,
+          ...(h.notApplicable?.length ? { notApplicableCount: h.notApplicable.length } : {}),
+          ...(h.omittedParts?.length ? { omittedParts: h.omittedParts } : {}),
+          ...(h.referenceNotes?.length ? { referenceNotesCount: h.referenceNotes.length } : {}),
+          ...(h.failedAreas?.length ? { failedAreas: h.failedAreas } : {}),
+          line: h.line,
+        },
+      },
     })
   }
   return h
@@ -4930,7 +5039,7 @@ export function textDiffOf(text: { same: boolean; unmatched?: readonly { page: n
   const where = [
     ...(text.unmatched ?? []).slice(0, 6).map((u) => `第 ${u.page} 页（离页顶 ${Math.round(u.baseline)} 磅）这一行原稿里对不上：“${cut(u.text)}”`),
     ...(text.missing ?? []).slice(0, 6).map((id) => `原稿的 ${id} 这一段在排好的 PDF 里没找到`),
-    ...(text.unrendered?.length ? [`有 ${text.unrendered.length} 处没排进 PDF`] : []),
+    ...(text.unrendered?.length ? [`另有 ${text.unrendered.length} 处特殊符号/表情因当前字体缺字形排成了「〓」`] : []),
   ]
   return { unmatched: text.unmatched?.length ?? 0, missing: text.missing?.length ?? 0, ...(text.unrendered?.length ? { unrendered: text.unrendered.length } : {}), where: where.length ? where : ['正文核对没通过（没有具体位置）'] }
 }
@@ -4938,6 +5047,9 @@ export function textDiffOf(text: { same: boolean; unmatched?: readonly { page: n
 function textNotes(build: { textSame?: boolean; textDiff?: TextDiff }): string[] {
   if (build.textSame !== false) return []
   const d = build.textDiff
+  if (d && d.unmatched === 0 && d.missing === 0 && (d.unrendered ?? 0) > 0) {
+    return [`正文文字已完整排入（无丢段、无错行）；另有 ${d.unrendered} 处特殊符号/表情因字体缺少字形排成了「〓」，可在右侧面板一键清理或替换为文字`]
+  }
   return [`排好的 PDF 和原稿的文字没有完全对上${d ? `（${d.unmatched} 行对不上、${d.missing} 段没找到）：${d.where.join('；')}` : ''}，请对照原稿看这几处`]
 }
 
