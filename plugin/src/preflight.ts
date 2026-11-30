@@ -1049,6 +1049,11 @@ export async function preflight(e: Engine, input: PreflightInput): Promise<Prefl
           if (!coverJustified && !nextJustified && !trailingJustified) {
             issues.push({ check: 'blank', where: 'pdf', what: `第 ${pt.page} 页是多余空白页（规范未要求奇数页起）`, page: pt.page, owner: 'typeset' })
           }
+          // 双面印刷下占页码的空白背面页（如偶数空白页计作第 8 页，不印字但下一页从 9 起）：同步推进该段页码序列，避免误报“从 7 跳到 9”
+          if ((pt.group === 'front' || pt.group === 'main') && pt.number) {
+            const blankPn = parsePrintedPageNo(pt.number)
+            if (blankPn) seqByGroup[pt.group].push(blankPn.n)
+          }
           continue
         }
         const group = pt.group

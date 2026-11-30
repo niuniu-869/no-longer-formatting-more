@@ -1,5 +1,6 @@
 // 用本机的 Chromium 内核浏览器把 HTML 打成 PDF。一次排版只开一个浏览器，用完就关。
 
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { chromium, type Browser } from 'playwright-core'
@@ -43,8 +44,26 @@ export function chromePath(opts: ChromeOptions = {}): string {
 
 export class PdfPrinter {
   private readonly browser: Browser
+  private readonly proc?: { pid?: number; exitCode?: number | null }
+  private readonly pid?: number
+  private closed = false
+  private readonly onExit?: () => void
   private constructor(browser: Browser) {
     this.browser = browser
+    const proc = (browser as unknown as { process?: () => { pid?: number; exitCode?: number | null } | null }).process?.() ?? undefined
+    this.proc = proc
+    this.pid = proc?.pid
+    if (process.platform === 'win32' && this.pid) {
+      this.onExit = () => {
+        if (this.closed || !this.pid) return
+        try {
+          execFileSync('taskkill', ['/PID', String(this.pid), '/T', '/F'], { stdio: 'ignore', timeout: 3000 })
+        } catch {
+          /* 已退出 */
+        }
+      }
+      process.once('exit', this.onExit)
+    }
   }
 
   static async launch(opts: ChromeOptions = {}): Promise<PdfPrinter> {
@@ -56,6 +75,10 @@ export class PdfPrinter {
 
   get version(): string {
     return this.browser.version()
+  }
+
+  get connected(): boolean {
+    return !this.closed && this.browser.isConnected()
   }
 
   /** 打开一个本地 HTML 文件，等字体加载完，按 CSS 的 @page 出 PDF。字体加载失败直接报错。 */
@@ -76,12 +99,30 @@ export class PdfPrinter {
   }
 
   async close(): Promise<void> {
-    await this.browser.close()
+    if (this.closed) return
+    this.closed = true
+    if (this.onExit) process.off('exit', this.onExit)
+    let closeErr = false
+    try {
+      await this.browser.close()
+    } catch {
+      closeErr = true
+    } finally {
+      // 仅在优雅关闭失败或子进程仍存活时才强制清理进程树，避免 Windows 下 PID 复用误杀无关进程
+      if (process.platform === 'win32' && this.pid && (closeErr || this.proc?.exitCode === null)) {
+        try {
+          execFileSync('taskkill', ['/PID', String(this.pid), '/T', '/F'], { stdio: 'ignore', timeout: 3000 })
+        } catch {
+          /* 进程已退出 */
+        }
+      }
+    }
   }
 }
 
-/** 开一个浏览器，做完就关（出错也关）。 */
-export async function withPrinter<T>(opts: ChromeOptions | undefined, fn: (p: PdfPrinter) => Promise<T>): Promise<T> {
+/** 开一个浏览器，做完就关（出错也关）；若传入已有连通的 printer 则复用且不关闭它（由调用方管理生命周期）。 */
+export async function withPrinter<T>(opts: ChromeOptions | undefined, fn: (p: PdfPrinter) => Promise<T>, shared?: PdfPrinter): Promise<T> {
+  if (shared?.connected) return await fn(shared)
   const p = await PdfPrinter.launch(opts)
   try {
     return await fn(p)

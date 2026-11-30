@@ -18,7 +18,7 @@ import type { AlignResult } from './align.ts'
 import { RENDERERS } from './blocks/index.ts'
 import { cellImageNotes } from './blocks/table.ts'
 import { calibrate, type Calibration } from './calibrate.ts'
-import { type ChromeOptions, withPrinter } from './chrome.ts'
+import { type ChromeOptions, type PdfPrinter, withPrinter } from './chrome.ts'
 import { buildFlow, type FlowItem } from './flow.ts'
 import { alignBody, type FootReport, printBody } from './footnote.ts'
 import { fallbackWarning, flowFallbacks, type GlyphHole, prepareGlyphs } from './glyphs.ts'
@@ -30,6 +30,8 @@ export { applyProfileNumbering } from './numbering.ts'
 export interface RenderOptions {
   fonts: FontTable
   chrome?: ChromeOptions
+  /** 复用已启动的浏览器实例（调用方负责在 finally 中关闭）。 */
+  printer?: PdfPrinter
   /** 放临时 HTML 的目录。不给就建一个系统临时目录，用完删掉。 */
   workDir?: string
 }

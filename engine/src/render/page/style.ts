@@ -335,7 +335,7 @@ function scanNames(s: string): { at: number; end: number; kinds: PartKind[]; nam
   return out
 }
 
-const NEGATIVE = /不编|不排|不设|不加|不印|不要|无需|不需|不用|没有|无页码|无页眉|不标|不计|不打印/
+const NEGATIVE = /不编|不排|不设|不加|不印|不要|无需|不需|不用|没有|无页码|无页眉|无页脚|无页眉页脚|不标|不计|不打印/
 const EVERY = /每页|各页|所有页|全部页|全文各页|每一页|其余部分|其余各页|其他各页|其他部分/
 
 const PART_KIND_BY_PART_NAME: Partial<Record<PartName, PartKind[]>> = {
@@ -365,8 +365,18 @@ function applyPartExclusions(profile: Profile, part: '页眉' | '页码', base: 
     ...(base.read ? { read: base.read } : {}),
   }
   const hasExplicitStart = !!findItem(profile, part, '起始规则')
+  const explicitScopePhrase = /从|自|起|开始|不设|无页眉|不加|除.*外|不编|无页码|所有页|全文|各页|每页|正文/
+  const incidentalCoverNote = /密级|封面首行|右上角|左上角/
   if (!hasExplicitStart) {
-    const scopeIt = profile.items.find((it) => (it.part === part || (part === '页码' && it.part === '页脚')) && it.prop === '其他' && typeof it.value === 'string' && (scanNames(`${it.say} ${it.value}`).length > 0 || NEGATIVE.test(`${it.say} ${it.value}`)))
+    const scopeIt = profile.items.find(
+      (it) =>
+        (it.part === part || (part === '页码' && it.part === '页脚')) &&
+        it.prop === '其他' &&
+        typeof it.value === 'string' &&
+        !incidentalCoverNote.test(`${it.say} ${it.value}`) &&
+        explicitScopePhrase.test(`${it.say} ${it.value}`) &&
+        (scanNames(`${it.say} ${it.value}`).length > 0 || NEGATIVE.test(`${it.say} ${it.value}`)),
+    )
     if (scopeIt && typeof scopeIt.value === 'string') {
       const text = scanNames(scopeIt.value).length ? scopeIt.value : `${scopeIt.say}；${scopeIt.value}`
       const read = readPresenceText(profile, text)
@@ -379,8 +389,8 @@ function applyPartExclusions(profile: Profile, part: '页眉' | '页码', base: 
   const except = new Set<PartKind>(out.except ?? [])
   const targetWord = part === '页码' ? /页码/ : /页眉/
   const explicitNeg = part === '页码'
-    ? /不编页码|无页码|不标页码|不计页码|不设页码|不排页码|不印页码|不要页码|没有页码/
-    : /不加页眉|无页眉|不设页眉|不排页眉|不印页眉|不要页眉|没有页眉/
+    ? /不编页码|无页码|无页脚|无页眉页脚|不标页码|不计页码|不设页码|不排页码|不印页码|不要页码|没有页码/
+    : /不加页眉|无页眉|无页眉页脚|不设页眉|不排页眉|不印页眉|不要页眉|没有页眉/
   for (const it of profile.items) {
     if (it.prop !== '其他' && it.prop !== '起始规则') continue
     if (it.part === part && it.prop === '起始规则') continue
@@ -413,6 +423,18 @@ function applyPartExclusions(profile: Profile, part: '页眉' | '页码', base: 
   if (part === '页码') {
     const fmtIt = findItem(profile, '页码', '页码格式')
     if (fmtIt && fmtIt.source.kind !== 'default' && typeof fmtIt.value === 'string' && /(?:^|,)\s*main\s*:/.test(fmtIt.value)) {
+      const grp = resolveOrder(profile).group
+      const hasMain = out.groups.includes('main') || out.kinds.some((k) => grp.get(k) === 'main')
+      if (!hasMain && !except.has('chapter')) out.groups = [...out.groups, 'main']
+    }
+  }
+  // 硬不变量：只要档案定义了页眉（非 default 的内容/字体/字号），且未明确排除正文（chapter），主体部分（main）必须有页眉，
+  // 防止封面/密级等零星附注把整篇正文页眉清空。
+  if (part === '页眉') {
+    const hasHeaderRule = profile.items.some(
+      (it) => it.part === '页眉' && (it.prop === '内容' || it.prop === '字体' || it.prop === '字号') && it.source.kind !== 'default',
+    )
+    if (hasHeaderRule || base.groups.includes('main')) {
       const grp = resolveOrder(profile).group
       const hasMain = out.groups.includes('main') || out.kinds.some((k) => grp.get(k) === 'main')
       if (!hasMain && !except.has('chapter')) out.groups = [...out.groups, 'main']

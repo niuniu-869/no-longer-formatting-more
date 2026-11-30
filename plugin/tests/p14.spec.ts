@@ -129,8 +129,9 @@ describe('第 1 项：读入的子 agent 先排上队，拆格式再派（拆格
     await prepare(w, { path: path.resolve(import.meta.dirname, '../../engine/fixtures/sample/sample.docx'), name: 'sample.docx' }, { spec: SPEC_FILE })
     await formatJobOf(w)?.done
     const nonFonts = order.filter((r) => r !== 'fonts')
-    expect(nonFonts[0]).toBe('read')
-    expect(nonFonts.indexOf('format')).toBeGreaterThan(nonFonts.indexOf('read'))
+    // 读入阶段改为零 LLM 确定性执行后，不占用并发槽位，format 第一时间直接启动
+    expect(nonFonts.includes('read')).toBe(false)
+    expect(nonFonts[0]).toBe('format')
   }, 60_000)
 })
 

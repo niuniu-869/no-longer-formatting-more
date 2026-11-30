@@ -341,8 +341,8 @@ export function recognizeCover(blocks: readonly RawBlock[]): CoverHit[] {
     else if (DATE_LINE.test(t)) add('coverDate', text(b.content).trim(), b.id)
   }
 
-  // 题目：没写明“题目：”时，按字号认（只在论文的封面上：有栏目或学位论文字样，又没有“检查表”“规范”这类文档名）
-  if (!evidence || lines.some((l) => !l.taken && l.emph && DOC_NOUN.test(squeeze(l.text)))) return normalize(hits)
+  // 题目：没写明“题目：”时，按字号认
+  if (lines.some((l) => !l.taken && l.emph && DOC_NOUN.test(squeeze(l.text)))) return normalize(hits)
   const floor = fieldSizes.length ? Math.max(...fieldSizes) : 0
   const notTitle = (t: string) =>
     DEGREE_LINE.test(t) ||
@@ -357,7 +357,38 @@ export function recognizeCover(blocks: readonly RawBlock[]): CoverHit[] {
     /^(——|—|--)/.test(t) ||
     /^\p{P}/u.test(t) ||
     /[:：]$/.test(t) ||
+    /^(分类号|密级|UDC|学号|学校代码|编号|培养单位|指导教师|导师|作者|专业|学院|学科)/i.test(t) ||
     t.length > 60
+
+  // 简化原稿封面（无“题目：”/“硕士学位论文”字样，仅 1–6 行居中/加粗大标题 + 作者名单）：
+  // 严格过滤校名、学位字样、机构、日期、占位符后，若唯一最大字号/突出行清晰可辨则提取题目；紧随其后的纯人名列表才提取作者。
+  if (!evidence) {
+    const bareLines = lines.filter((l) => l.page === 0 && !l.taken)
+    const hasProse = bareLines.some((l) => /[。！？!?]$/.test(squeeze(l.text)) && squeeze(l.text).length > 30)
+    if (bareLines.length < 1 || bareLines.length > 6 || hasProse) return normalize(hits)
+    const zhBareOk = (l: Line) => l.page === 0 && !isEnglish(l.text) && /[一-鿿]{4}/.test(l.text) && !notTitle(squeeze(l.text))
+    const bareCandidates = bareLines.filter((l) => zhBareOk(l) && l.emph)
+    if (!bareCandidates.length) return normalize(hits)
+    const zhBare = biggestRun(lines, zhBareOk, 0)
+    const chosenTitle =
+      zhBare ??
+      (bareCandidates.length === 1 && bareCandidates[0] === bareLines[0] ? [bareCandidates[0]!] : undefined)
+    if (chosenTitle) {
+      const titleVal = chosenTitle.map((l) => l.text.trim()).join('')
+      add('title', titleVal, chosenTitle[0]!.id)
+      const afterIdx = lines.indexOf(chosenTitle.at(-1)!) + 1
+      const nextLine = lines[afterIdx]
+      if (nextLine && !nextLine.taken && nextLine.page === 0) {
+        const rawAuthor = nextLine.text.trim()
+        const sqAuthor = squeeze(rawAuthor)
+        const notOrg = !/(大学|学院|学校|研究院|研究所|中心|实验室|公司|部|系|基金|项目|摘要|关键词|邮编|省|市|区|[:：。！？])/.test(sqAuthor)
+        const tokens = rawAuthor.split(/[\s\u3000、]+/).filter(Boolean)
+        const looksNameList = tokens.length >= 1 && tokens.length <= 10 && tokens.every((tk) => /^[一-鿿·]{2,4}$/.test(tk))
+        if (notOrg && looksNameList) add('author', rawAuthor, nextLine.id)
+      }
+    }
+    return normalize(hits)
+  }
   const isSubtitle = (l: Line) =>
     l.page === 0 && !l.taken && !isEnglish(l.text) && /^(?:——|—|--|──)\s*[一-鿿A-Za-z0-9]/.test(l.text.trim()) && squeeze(l.text).length <= 60
   const appendSubtitleAfter = (lastId: string, base: string): string => {

@@ -149,15 +149,17 @@ export function titleCandidate(text: string): string {
   return title
 }
 
-/** 没有封面元数据时，从正文第一块明确的一级标题补齐页眉题目。章节标题不作为论文题目。 */
+/** 没有封面元数据时，从正文第一块明确的一级标题补齐页眉题目。章节标题与关键词等短节名不作为论文题目。 */
 export function titleFromFirstChapterHeading(
   doc: Pick<DocLike, 'parts'>,
   inlineText: (content: readonly InlineLike[]) => string,
 ): { title: string; block?: string } {
+  if (doc.parts.some((p) => p.kind === 'cover')) return { title: '' }
   const block = doc.parts.find((p) => p.kind === 'chapter')?.blocks?.[0]
   if (!block || block.kind !== 'heading' || block.level !== 1 || !block.content) return { title: '' }
   const raw = `${block.label ?? ''}${inlineText(block.content)}`.replace(/\s+/g, ' ').trim()
-  if (/^(?:第[一二三四五六七八九十百\d]+章|[一二三四五六七八九十百\d]+[、.．]|绪论|导论|引言|导言|结论|参考文献|附录|致谢)/u.test(raw)) return { title: '' }
+  if (/^(?:第[一二三四五六七八九十百\d]+章|[一二三四五六七八九十百\d]+[、.．\s]|绪论|导论|引言|导言|结论|摘要|英文摘要|abstract|关键词|keywords?|目录|contents|title|参考文献|附录|致谢)/iu.test(raw)) return { title: '' }
+  if ([...raw].length <= 6) return { title: '' }
   const title = titleCandidate(raw)
   return title ? { title, block: block.id } : { title: '' }
 }
@@ -193,13 +195,42 @@ export interface CoverInput {
   raw: ReadonlyMap<string, RawLike>
   /** 论文题目从哪来：帮手从封面认的（块 id），或暂用文件名。 */
   title?: { from: 'agent' | 'file'; block?: string }
+  /** 启用的自定义封面/题名页 HTML（format/pages/cover.html 等），从中提取 {{key}} 栏目供面板编辑。 */
+  customPages?: Readonly<Record<string, string>>
+}
+
+const MUSTACHE_KEY_RE = /\{\{\s*([A-Za-z]\w*)\s*\}\}/g
+
+function customPageSlots(pages: Readonly<Record<string, string>> | undefined, keys: Readonly<Record<string, string>>): Slot[] {
+  if (!pages) return []
+  const out: Slot[] = []
+  const seen = new Set<string>()
+  const map: readonly [string[], string][] = [
+    [['cover', '封面'], '封面'],
+    [['title-zh', '题名页'], '题名页'],
+    [['title-en', '英文题名页'], '英文题名页'],
+  ]
+  for (const [names, page] of map) {
+    const html = names.map((n) => pages[n]).find((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    if (!html) continue
+    for (const m of html.matchAll(MUSTACHE_KEY_RE)) {
+      const key = m[1]!
+      if (!(key in keys)) continue
+      const sig = `${key}|${page}`
+      if (seen.has(sig)) continue
+      seen.add(sig)
+      out.push({ key, label: describe(key, keys).label, page, ...(LINES.has(key) ? { lines: true } : {}) })
+    }
+  }
+  return out
 }
 
 /** 封面怎么排、每栏的值和来处。档案没有封面的版式时返回 undefined。 */
 export function coverState(o: CoverInput): CoverState | undefined {
-  const form = isFormCover(o.items)
+  const customSlots = customPageSlots(o.customPages, o.keys)
+  const form = isFormCover(o.items) || customSlots.length > 0
   if (!form && o.doc.parts.some((p) => p.kind === 'cover')) return { how: 'asIs', fields: [] }
-  const slots = form ? formSlots(o.items, o.keys) : legacySlots(o.items, o.keys)
+  const slots = customSlots.length > 0 ? customSlots : isFormCover(o.items) ? formSlots(o.items, o.keys) : legacySlots(o.items, o.keys)
   if (!slots.length) return undefined
   const fields: CoverField[] = []
   for (const s of slots) {

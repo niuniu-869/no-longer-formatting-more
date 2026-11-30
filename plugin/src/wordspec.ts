@@ -442,9 +442,43 @@ export function wordToBaselines(
     const w = wordOf(it)
     if (it.slot && w?.kind !== 'space') continue
     if (w?.kind === 'space') {
-      // 另起一页的部位的段前：变成它在页首的位置。目录除外：排版器里目录的“位置”是标题下面第一条目录的基线（render/parts/toc.ts），
-      // 规范给目录写的段前说的是条目，照段间距算（换成位置以后目录校准失败过）
-      if (w.side === 'before' && to !== '目录' && to !== '英文目录' && startsPage(to) && from !== to && !it.slot) {
+      // 另起一页的部位的段前（含摘要/目录等独立部分 slot=title 的标题段前）：变成它在页首的位置。
+      // 目录条目除外：排版器里目录不带 slot 的“位置”是标题下面第一条目录的基线（render/parts/toc.ts）。
+      const titledParts = new Set(['中文摘要', '英文摘要', '目录', '英文目录', '参考文献', '致谢', '附录', '成果清单'])
+      if (w.side === 'before' && it.slot === 'title' && titledParts.has(it.part)) {
+        const m = mo.m(it.part, 'title')
+        const sb = space.get(spaceKey(it.part, 'title', 'before')) ?? 0
+        const pos = r2(T + sb + m.above)
+        for (const old of items) if (old !== it && old.part === it.part && old.prop === '位置' && old.slot === 'title' && !old.pair && !isSpec(old)) drop.add(old)
+        it.prop = '位置'
+        delete it.pair
+        it.value = pos
+        it.unit = '磅'
+        note(it, `换算：${it.part}标题另起一页，页首基线 = 上边距 ${r2(T)} + 段前 ${r2(sb)} + 标题行基线距行顶 ${r2(m.above)} = ${pos} 磅`)
+        it.check = { metric: 'position', of: it.part, target: pos, tol: 0.6, title: true }
+        continue
+      }
+      if (w.side === 'after' && it.slot === 'title' && (it.part === '中文摘要' || it.part === '英文摘要')) {
+        const targetPart = it.part
+        const hasExplicitSpecGap = items.some((x) => x !== it && isSpec(x) && x.pair?.from === '一级标题' && x.pair?.to === targetPart && !x.slot)
+        if (!hasExplicitSpecGap) {
+          const a = mo.m(targetPart, 'title')
+          const b = mo.m(targetPart)
+          const after = space.get(spaceKey(targetPart, 'title', 'after')) ?? 0
+          const before = space.get(spaceKey(targetPart, undefined, 'before')) ?? 0
+          const g = r2(a.below + after + before + b.above)
+          for (const old of items) if (old !== it && old.pair?.from === '一级标题' && old.pair?.to === targetPart && !old.slot && !isSpec(old)) drop.add(old)
+          delete it.slot
+          it.prop = '段前'
+          it.pair = { from: '一级标题', to: targetPart }
+          it.value = g
+          it.unit = '磅'
+          note(it, `换算：${targetPart}标题到${targetPart}正文首行基线距离 = 标题行底到基线 ${r2(a.below)} + 段后 ${r2(after)} + 段前 ${r2(before)} + 正文行顶到基线 ${r2(b.above)} = ${g} 磅`)
+          it.check = { metric: 'gap', from: '一级标题', to: targetPart, target: g, tol: 0.6 }
+          continue
+        }
+      }
+      if (w.side === 'before' && !titledParts.has(to) && startsPage(to) && from !== to && !it.slot) {
         const m = mo.m(to)
         const sb = space.get(spaceKey(to, undefined, 'before')) ?? 0
         const pos = r2(T + sb + m.above)

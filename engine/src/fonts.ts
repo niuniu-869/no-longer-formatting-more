@@ -161,7 +161,7 @@ export const FONT_ALIASES: Record<string, string[]> = {
   宋体: ['SimSun', 'NSimSun', 'Songti SC', 'STSong', 'SimSun_GB2312', 'NotoSerifCJK', 'SourceHanSerif', '思源宋体', 'Song', '宋体_GB2312', '宋体'],
   黑体: ['SimHei', 'Heiti SC', 'STHeiti', 'NotoSansCJK', 'SourceHanSans', '思源黑体', 'Hei', '黑体'],
   楷体: ['KaiTi', 'KaiTi_GB2312', 'Kaiti SC', 'STKaiti', 'SimKai', 'Kai', '楷体_GB2312', '楷体'],
-  仿宋: ['FangSong', 'FangSong_GB2312', 'SimFang', 'Fang', '仿宋_GB2312', '仿宋'],
+  仿宋: ['FangSong', 'FangSong_GB2312', 'SimFang', 'Fang', '仿宋_GB2312', '仿宋', '仿宋体'],
   'Times New Roman': ['TimesNewRoman', 'Times New Roman', 'Times-Roman', 'Times', 'NimbusRoman', 'NimbusRomNo9L', 'TeXGyreTermes', 'LiberationSerif'],
   Arial: ['Arial', 'Helvetica', 'NimbusSans', 'TeXGyreHeros', 'LiberationSans'],
   'Courier New': ['CourierNew', 'Courier', 'NimbusMono', 'TeXGyreCursor', 'LiberationMono'],

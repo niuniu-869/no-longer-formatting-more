@@ -89,7 +89,7 @@ export function htmlText(html: string): string {
     .replace(/<(script|style|noscript|template|svg|head)\b[\s\S]*?<\/\1\s*>/gi, ' ')
     .replace(/<\/(td|th)\s*>\s*(?=<(td|th)\b)/gi, ' | ')
     .replace(/<(br|hr)\b[^>]*>/gi, '\n')
-    .replace(/<\/?(p|div|h[1-6]|li|ul|ol|tr|table|thead|tbody|tfoot|section|article|header|footer|nav|aside|blockquote|pre|dl|dt|dd|caption|figure|figcaption|main|form)\b[^>]*>/gi, '\n')
+    .replace(/<\/?(p|div|h[1-6]|li|ul|ol|tr|table|thead|tbody|tfoot|section|article|header|footer|nav|aside|blockquote|pre|dl|dt|dd|caption|figure|figcaption|main|form)\b[^>]*>/gi, '\n\n')
     .replace(/<[^>]+>/g, '')
     .replace(/&#x([0-9a-f]+);/gi, (_, h: string) => String.fromCodePoint(parseInt(h, 16)))
     .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
@@ -98,7 +98,7 @@ export function htmlText(html: string): string {
     .split('\n')
     .map((l) => l.replace(/[ \t ]+/g, ' ').trim())
     .filter((l) => l && l !== '|')
-    .join('\n')
+    .join('\n\n')
 }
 
 /** 提取 Word 规范或模板的正文、表格、脚注与全部 Word 批注（保留批注锚点上下文，不用于读入论文原稿）。 */
@@ -125,10 +125,12 @@ export function docxSpecText(e: Engine, filePath: string, paragraphSep = '\n\n')
   return [...blocks, ...commentBlocks].join(paragraphSep)
 }
 
-/** 提取单份规范/模板文件的纯文本（用于同时上传“规范+模板”两份文件时合并给拆格式阶段）。 */
+const PDF_PARA_START = /^(?:第[一二三四五六七八九十百\d]+[章节条款]|[一二三四五六七八九十]+[、.．]|[（(][一二三四五六七八九十\d]+[)）]|\d+(?:\.\d+){0,3}[\s、.．)]|附\s*录|表\s*\d|图\s*\d|注\s*[:：]|说明\s*[:：])/
+
+/** 提取单份规范/模板文件的纯文本，保留双换行段落边界供 numberSpec() 分段与 scanRisk() 精确二分定位。 */
 export async function extractSpecFileText(e: Engine, filePath: string): Promise<string> {
   const ext = extOf(filePath)
-  if (ext === '.docx' || ext === '.doc') return docxSpecText(e, filePath, '\n')
+  if (ext === '.docx' || ext === '.doc') return docxSpecText(e, filePath, '\n\n')
   if (ext === '.md' || ext === '.markdown') {
     return e.ingestFile(filePath, {}).blocks
       .map((b) => {
@@ -136,18 +138,50 @@ export async function extractSpecFileText(e: Engine, filePath: string): Promise<
         return b.table.rows
           .map((row) => row.map((c) => e.inlineText(c.content).replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean).join(' | '))
           .filter(Boolean)
-          .join('\n')
+          .join('\n\n')
       })
       .map((s) => s.trim())
       .filter(Boolean)
-      .join('\n')
+      .join('\n\n')
   }
   if (ext === '.pdf') {
     const pages = await e.extractLines(new Uint8Array(await fs.readFile(filePath)))
-    return pages
-      .flatMap((p) => p.lines.map((l) => l.text.trim()))
-      .filter(Boolean)
-      .join('\n')
+    const paras: string[] = []
+    for (const p of pages) {
+      const lines = p.lines
+        .map((l) => ({ baseline: l.baseline, size: l.size, x0: l.x0, text: l.text.trim() }))
+        .filter((l) => l.text.length > 0)
+      if (!lines.length) continue
+      const gaps: number[] = []
+      for (let i = 1; i < lines.length; i++) {
+        const d = lines[i]!.baseline - lines[i - 1]!.baseline
+        if (d > 2 && d < 60) gaps.push(d)
+      }
+      gaps.sort((a, b) => a - b)
+      const medPitch = gaps.length ? gaps[Math.floor(gaps.length / 2)]! : 18
+      let buf = ''
+      let prev: (typeof lines)[number] | undefined
+      const flush = () => {
+        const t = buf.trim()
+        if (t) paras.push(t)
+        buf = ''
+      }
+      for (const l of lines) {
+        const dy = prev ? l.baseline - prev.baseline : 0
+        const newPara =
+          !prev ||
+          dy > medPitch * 1.45 ||
+          PDF_PARA_START.test(l.text) ||
+          (prev && /[。！？；：:]$/.test(prev.text)) ||
+          (prev && Math.abs(l.size - prev.size) >= 1.5) ||
+          buf.length >= 320
+        if (newPara && buf) flush()
+        buf = buf ? `${buf}${/[A-Za-z0-9]$/.test(buf) && /^[A-Za-z0-9]/.test(l.text) ? ' ' : ''}${l.text}` : l.text
+        prev = l
+      }
+      flush()
+    }
+    return paras.join('\n\n')
   }
   const raw = await fs.readFile(filePath, 'utf8')
   if (ext === '.html' || ext === '.htm') return htmlText(raw)
@@ -163,7 +197,7 @@ export async function combineFormatSpecs(
   const parts: string[] = []
   for (const f of files) {
     const body = (await extractSpecFileText(e, f.path)).trim()
-    if (body) parts.push(`=== ${f.label}：《${f.name}》 ===\n${body}`)
+    if (body) parts.push(`=== ${f.label}：《${f.name}》 ===\n\n${body}`)
   }
   await fs.mkdir(outPath.replace(/[\\/][^\\/]+$/, ''), { recursive: true })
   await fs.writeFile(outPath, `${parts.join('\n\n')}\n`, 'utf8')

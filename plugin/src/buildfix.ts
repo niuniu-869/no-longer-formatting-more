@@ -15,7 +15,7 @@ const where = (it: FormatItem) => `${it.part}/${it.prop}${it.level !== undefined
 /** 常见中文 GB2312 / GBK / 英文别名 → 标准字体名（仅在字体表真有该标准字体时规整）。 */
 const CJK_FONT_CANONICAL: readonly [RegExp, string][] = [
   [/^(?:楷体|kaiti|simkai)[-_]?(?:gb2312|gbk|sc)?$/i, '楷体'],
-  [/^(?:仿宋|fangsong)[-_]?(?:gb2312|gbk|sc)?$/i, '仿宋'],
+  [/^(?:仿宋体?|fangsong)[-_]?(?:gb2312|gbk|sc)?$/i, '仿宋'],
   [/^(?:宋体|simsun|nsimsun)[-_]?(?:gb2312|gbk|sc)?$/i, '宋体'],
   [/^(?:黑体|simhei)[-_]?(?:gb2312|gbk|sc)?$/i, '黑体'],
 ]

@@ -167,14 +167,13 @@ export function typesetterPrompt(mode: Mode, profiles: readonly ProfileInfo[] = 
 }
 
 export const CHILD_PROMPT = [
-  '你是被排版员派出的帮手，只做任务里写明的那一件事，不要调用任务没要求的工具，不要改写或复述论文的文字。',
-  '你有一个工作目录。可以在其中运行 bash、读写文件、调用 nlfm；工作目录之外只读引擎和本次交来的输入。不要启动 workflow、agent 或其他委派工具。',
-  '工具包说明已经附在任务里，不用再去读 TOOLKIT.md，也不要浏览、搜索仓库（不读 SPEC.md、plugin/、engine/src、qa/、research/）；任务里写明了要读哪几个文件、交什么。需要自定义版式时可以写 CSS、HTML 或脚本，并把结果写回会话目录。',
-  '有 structured_output 工具时，最终结果必须通过调用它提交，参数严格符合它的 schema；不要用普通文字作答。',
+  '你是论文排版工作台的子 agent，只做任务里写明的那一件事，不要调用任务没要求的工具，不要改写或复述论文原文。',
+  '不要启动 workflow、agent 或其他委派工具，只读写当前工作目录下的文件。',
+  '有 structured_output 工具时，最终结果必须通过调用它提交，参数严格符合 schema；不要用普通文字作答。',
 ].join('\n')
 
 function childTaskPrompt(cwd: string, task: string): string {
-  return [CHILD_PROMPT, `工作目录：${cwd}`, `工具包命令：${join(cwd, 'nlfm')}`, '', task].join('\n')
+  return [CHILD_PROMPT, `工作目录：${cwd}`, '', task].join('\n')
 }
 
 interface TurnBoundary { openTurnStartSeq: number | null; lastTurn: number }
@@ -1168,7 +1167,7 @@ export function apply(ctx: Context, config: Config): void {
           const nextModel = aligned?.model ?? cur.model
           const baseEffort = config.reasoningEffort || aligned?.reasoningEffort || cur.reasoningEffort || ''
           const targetEffort = child
-            ? (explicitChildEffort || (baseEffort === 'max' ? 'low' : config.reasoningEffort || cur.reasoningEffort))
+            ? (explicitChildEffort || (baseEffort === 'max' || baseEffort === 'high' ? 'low' : config.reasoningEffort || cur.reasoningEffort))
             : (config.reasoningEffort || aligned?.reasoningEffort || cur.reasoningEffort)
           if (nextProvider !== cur.provider || nextModel !== cur.model || targetEffort !== cur.reasoningEffort) {
             modelApi.select({

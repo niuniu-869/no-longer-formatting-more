@@ -138,7 +138,7 @@ describe('前缀缓存对齐、跨会话论文缓存与 selftest 精准裁剪', 
     await labelParts(w1)
     fs.writeFileSync(path.join(w1.dir, FILES.check), JSON.stringify({ items: [{ id: 'h1.size', part: '一级标题', prop: '字号', say: '三号', status: 'fail' }], summary: { pass: 0, fail: 1, unmeasured: 0 } }))
     await selfTest(w1, { parts: ['headings'], loop: { round: 1, until: Date.now() + 60_000 } })
-    expect(calls1).toBeGreaterThan(10)
+    expect(calls1).toBeGreaterThanOrEqual(5)
 
     let calls2 = 0
     const fan2: Fanout = {

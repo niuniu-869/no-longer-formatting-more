@@ -227,7 +227,12 @@ export function classify(input: HonestInput): Honest {
   const droppedAt = new Set((input.record?.droppedItems ?? []).map((d) => `${d.part}|${d.prop}`))
   // 拆格式拆出了、会话档案里没有的规范和模板项（循环里没并进去）：列进复核，那个位置上的通行做法也不算“规范没写”
   const have = new Set(profile.items.map((it) => it.id))
-  const missed = (input.formatProfile ?? []).filter((it) => it.source.kind !== 'default' && !have.has(it.id))
+  const localFontBaseIds = new Set(
+    profile.items
+      .filter((it) => it.id.endsWith('.local-font'))
+      .map((it) => it.id.slice(0, -'.local-font'.length)),
+  )
+  const missed = (input.formatProfile ?? []).filter((it) => it.source.kind !== 'default' && !have.has(it.id) && !localFontBaseIds.has(it.id))
   const missedAt = new Set(missed.map(placeOf))
   for (const x of input.notMerged ?? []) droppedAt.add(`${x.part}|${x.prop}`)
   // 规范、模板对这个部位的这个属性写了（哪怕写在排版器不认的小名、级别上）：同一部位同一属性上的通行做法不算“规范没写”，列进复核
@@ -235,6 +240,10 @@ export function classify(input: HonestInput): Honest {
   // 交了范文（或规范本身是排好的模板：拆格式的子 agent 量过规范文件本身）时，范文实测本该量得出的位置落到通行做法的，
   // 不是“规范没写”，是代码没从范文、模板上量出来（P15：一所学校的范文右边距 25 毫米，参照档案认不出正文，落到通行做法 20 毫米还说规范没写）
   const templateNote = templateGiven(input)
+  const sampleIsPdf = Boolean(input.record?.sample && /\.pdf$/i.test(input.record.sample))
+  // 按（原要求字体 → 实际替代字体）聚合本机缺字替换，避免同一款缺失字体克隆出十余条复核噪点，同时绝不隐瞒真实字体替换
+  const localFontGroups = new Map<string, { asked: string; to: string; items: FormatItem[] }>()
+  const rejectedAreaHit = new Set<GroupId>()
   const pageIssues = report?.pageIssues ?? []
   /** 页级核对或排版提醒命中的部位/属性：不能静默算“通过”，挪进复核并带上页码和原因（P17a 第 13 项）。 */
   const pageIssueGate = (it: FormatItem): { why: string; pages: number[] } | undefined => {
@@ -291,6 +300,21 @@ export function classify(input: HonestInput): Honest {
     const pages = () => pagesFor(it.part, r, map, input.pageTable)
     const ref = it.source.kind === 'spec' ? { clause: it.source.ref.clause, quote: it.source.ref.quote } : {}
     if (from === 'area') {
+      // 本机缺字替代项（*.local-font）：绝不计入 defaultIds，改为按（原字体→替代字体）聚合输出一条清晰诚实的复核提示
+      if (it.id.endsWith('.local-font')) {
+        const baseId = it.id.slice(0, -'.local-font'.length)
+        const orig = (input.formatProfile ?? []).find((x) => x.id === baseId)
+        const askedFont = typeof orig?.value === 'string' ? orig.value : (/本机没有“([^”]+)”/.exec(String(it.say ?? ''))?.[1] ?? '指定字体')
+        const toFont = String(it.value)
+        const gk = `${askedFont}=>${toFont}`
+        let g = localFontGroups.get(gk)
+        if (!g) {
+          g = { asked: askedFont, to: toFont, items: [] }
+          localFontGroups.set(gk, g)
+        }
+        g.items.push(orig ?? it)
+        continue
+      }
       // 通行做法：这个部位没拆完、或规范这一项没拆出来的，不能说“规范没写”
       if (unprovided.has(areaOfPart(it.part)) || droppedAt.has(`${it.part}|${it.prop}`) || missedAt.has(placeOf(it))) continue
       // 启用文档存在性门控时：原稿不存在的元素/部件、asIs 封面空槽位与无正文声明页槽位不计入 defaultIds（也不算 pass），避免把 46 项生效默认项吹成 228 项
@@ -310,7 +334,12 @@ export function classify(input: HonestInput): Honest {
         }
       }
       if (rejectedAreas.has(areaOfPart(it.part)) && it.prop !== '其他') {
-        review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: rejectedWhy, pages: pagesFor(it.part, results.get(it.id), map, input.pageTable), from: 'area' })
+        if (useGate) {
+          rejectedAreaHit.add(areaOfPart(it.part))
+          defaultIds.push(it.id)
+        } else {
+          review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: rejectedWhy, pages: pagesFor(it.part, results.get(it.id), map, input.pageTable), from: 'area' })
+        }
         continue
       }
       // 这一位置本身没有规范项，但同一部位同一属性规范写了（写在排版器用不上的小名、级别上）：成品按通行做法排的，要你对照规范看
@@ -323,7 +352,15 @@ export function classify(input: HonestInput): Honest {
         }
         continue
       }
-      if (templateNote && SAMPLE_MEASURABLE.has(`${it.part}|${it.prop}`) && !it.slot && !it.pair && it.level === undefined && !profile.items.some((x) => x !== it && x.source.kind !== 'default' && placeOf(x) === placeOf(it))) {
+      if (
+        templateNote &&
+        SAMPLE_MEASURABLE.has(`${it.part}|${it.prop}`) &&
+        !(it.part === '正文' && it.prop === '数量' && !sampleIsPdf) &&
+        !it.slot &&
+        !it.pair &&
+        it.level === undefined &&
+        !profile.items.some((x) => x !== it && x.source.kind !== 'default' && placeOf(x) === placeOf(it))
+      ) {
         review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: `交了${templateNote}，代码没从上面量出这一项（认不出这一部分），${input.checkOnly ? '这一项是按通行做法查的' : '成品按通行做法排的'}，请对照${templateNote}看`, pages: pagesFor(it.part, results.get(it.id), map, input.pageTable), from: 'area' })
         continue
       }
@@ -352,7 +389,15 @@ export function classify(input: HonestInput): Honest {
       })
       continue
     }
-    const refKind = refHeadingOrLabelKind(it)
+    if (useGate && isUnusedCoverOrDeclSlot(it.part) && (!r || r.status === 'unmeasured')) {
+      notApplicable.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '当前版面未启用该模板槽位', pages: [], from, ...ref })
+      continue
+    }
+    if (useGate && (!r || r.status === 'unmeasured') && isPairMissingElement(it, r)) {
+      notApplicable.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '文档中未出现该相邻元素组合，未涉及', pages: [], from, ...ref })
+      continue
+    }
+    const refKind = !it.pair && it.source.kind === 'spec' ? refHeadingOrLabelKind(it) : undefined
     if (refKind === 'colon-label') {
       add('规范要求以带冒号的“参考文献：”作为前置标识行，当前按章节标题排版，请对照规范人工核对')
       continue
@@ -387,8 +432,32 @@ export function classify(input: HonestInput): Honest {
       continue
     }
     if (typesetKnown && used && !used.has(it.id)) {
-      if (useGate && (CONTENT_PROPS.has(it.prop) || it.part === '封面' || it.part === '题目' || it.part === '声明页' || it.part === '目录' || it.part === '表格' || it.part === '正文')) {
-        addRefNote({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '规范另有细则或印刷体例（引擎不直接驱动该位置），供人工参考', pages: pages(), from, ...ref })
+      const isPrintOnlySpec =
+        (it.part === '纸张' && !!it.slot) ||
+        it.part === '书脊' ||
+        it.part === '装订' ||
+        (it.part === '全文' && (CONTENT_PROPS.has(it.prop) || it.prop === '行距'))
+      if (
+        useGate &&
+        (isPrintOnlySpec ||
+          CONTENT_PROPS.has(it.prop) ||
+          it.part === '封面' ||
+          it.part === '题目' ||
+          it.part === '声明页' ||
+          it.part === '目录' ||
+          it.part === '表格' ||
+          it.part === '正文' ||
+          it.part === '其他' ||
+          it.part === '作者信息' ||
+          it.part === '图' ||
+          (it.part === '关键词' && (it.slot === 'cn' || it.slot === 'en') && it.prop !== '分隔符') ||
+          (it.part === '图题' && it.slot === 'sub'))
+      ) {
+        if (it.part === '图题' && it.slot === 'sub') {
+          notApplicable.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '本稿不含分图子图，未涉及', pages: [], from, ...ref })
+        } else {
+          addRefNote({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '规范另有细则或印装体例（引擎不直接驱动该位置），供人工参考', pages: pages(), from, ...ref })
+        }
       } else {
         add('排版器用不上这一项（排版器不认它写的位置），成品里没照它排')
       }
@@ -399,15 +468,30 @@ export function classify(input: HonestInput): Honest {
     // 认不出范文正文时按版面统计量的版心边界（formatting.ts 的 measureFrame）：数是估的，不算按模板核对通过
     if (it.source.kind === 'sample' && String(it.source.measured ?? '').startsWith(FRAME_MEASURED)) { add('范文的正文没认出来，版心边界是按满行统计量的，成品照这个排了，请对照范文核对'); continue }
     if (!r || r.status === 'unmeasured') {
+      const rWhy = r?.why ?? ''
       if (isPairMissingElement(it, r)) {
         notApplicable.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '文档中未出现该相邻元素组合，未涉及', pages: [], from, ...ref })
         continue
       }
-      if (CONTENT_PROPS.has(it.prop) || /内容性的规则|位置照原稿/.test(r?.why ?? '')) {
+      // 基于真实零样本实测证据（n === 0）分流空集检查项，绝不把真失败藏进 notApplicable，也绝不把无样本标成 pass
+      const zeroSamples = ((r as { samples?: number } | undefined)?.samples ?? 0) === 0
+      if (useGate && zeroSamples && /只管封面或印制用纸/.test(rWhy)) {
+        addRefNote({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: rWhy, pages: [], from, ...ref })
+        continue
+      }
+      if (
+        useGate &&
+        zeroSamples &&
+        /没有两行以上的|没有折成两行以上的|只有一行，没有多行行距可量|没有以.*开头的页|里没有汉字|里没有西文或数字|本稿.*均为不编号标题|没有认出带编号的|没有在同一页找到成对的/.test(rWhy)
+      ) {
+        notApplicable.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: rWhy, pages: [], from, ...ref })
+        continue
+      }
+      if (CONTENT_PROPS.has(it.prop) || /内容性的规则|位置照原稿/.test(rWhy)) {
         if (useGate) addRefNote({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '属于内容或体例要求，代码无法自动核验，供人工参考', pages: pages(), from, ...ref })
         else add('属于内容或体例要求，代码无法自动核验，请人工核对')
       } else {
-        const detail = r?.why ? `（${r.why.slice(0, 60)}）` : ''
+        const detail = rWhy ? `（${rWhy.slice(0, 60)}）` : ''
         add(input.checkOnly ? `检查器暂量不到这一项${detail}，请人工核对` : `已按该样式排版，检查器暂量不到这一项${detail}，请人工核对`)
       }
       continue
@@ -490,6 +574,23 @@ export function classify(input: HonestInput): Honest {
     }
     review.push({ id: d.id, part: d.part, prop: d.prop, say: `${partName(d.part)}：${d.say}`, why: `规范写了，没拆出来（${d.why.slice(0, 80)}），按通行做法排的`, pages: pagesFor(d.part, undefined, map, input.pageTable), from: 'spec', ...(d.clause ? { clause: d.clause } : {}), ...(d.quote ? { quote: d.quote } : {}) })
   }
+  for (const g of localFontGroups.values()) {
+    const parts = [...new Set(g.items.map((x) => partName(x.part)))]
+    const allPages = [...new Set(g.items.flatMap((x) => pagesFor(x.part, undefined, map, input.pageTable)))].sort((a, b) => a - b).slice(0, 12)
+    const first = g.items[0]!
+    const baseId = first.id.replace(/\.local-font$/, '')
+    const partSummary = parts.length > 3 ? `${parts.slice(0, 3).join('、')}等 ${parts.length} 个部位` : parts.join('、')
+    review.push({
+      id: baseId,
+      part: g.items.length === 1 ? first.part : '全文',
+      prop: first.prop,
+      say: g.items.length === 1 ? sayOf(first) : `本地字体替代：${g.asked} → ${g.to}`,
+      why: `规范或模板要求的字体「${g.asked}」本机未安装，已自动用「${g.to}」替代排版（涉及${partSummary}，共 ${g.items.length} 处），请确认是否需安装原字体`,
+      pages: allPages,
+      from: fromOf(first),
+      ...(first.source.kind === 'spec' ? { clause: first.source.ref.clause, quote: first.source.ref.quote } : {}),
+    })
+  }
   for (const it of missed) {
     if ((input.notMerged ?? []).some((x) => x.id === it.id)) continue
     review.push({ id: it.id, part: it.part, prop: it.prop, say: sayOf(it), why: '规范或模板写了，拆出来了，但没并进这一版成品（成品按通行做法或范文排的）', pages: pagesFor(it.part, undefined, map, input.pageTable), from: fromOf(it), ...(it.source.kind === 'spec' ? { clause: it.source.ref.clause, quote: it.source.ref.quote } : {}) })
@@ -497,6 +598,11 @@ export function classify(input: HonestInput): Honest {
   for (const x of input.notMerged ?? []) {
     if (profile.items.some((it) => it.id === x.id)) continue
     review.push({ id: x.id, part: x.part, prop: x.prop, say: `${partName(x.part)}：${x.say}`, why: `规范写了，后交的格式没并进这一版（${x.why.slice(0, 120)}），成品没照它排`, pages: pagesFor(x.part, undefined, map, input.pageTable), from: 'spec' })
+  }
+  for (const a of rejectedAreaHit) {
+    if (unprovided.has(a) || (input.record?.rejected?.onlyRejected ?? []).includes(a)) continue
+    const area = input.record?.areas?.find((x) => x.id === a)
+    review.push({ part: a, prop: '全部', say: `「${area?.label ?? a}」部分条款被拒收`, why: rejectedWhy, pages: [], from: 'area' })
   }
   for (const a of input.record?.rejected?.onlyRejected ?? []) {
     if (unprovided.has(a)) continue

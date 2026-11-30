@@ -375,7 +375,7 @@ export async function coverGuard(
   const unembedded: string[] = []
   const notes: string[] = []
   const clean = (s: string) => e.normText(s).replace(UNDERSCORE, '')
-  const fold = (s: string) => clean(s).normalize('NFKC')
+  const fold = (s: string) => clean(s).normalize('NFKC').toLowerCase()
 
   const gp = guardPages(input.pageTable)
   if (!gp) notes.push('页表（pageTable）认不出，封面、声明页一页也没认出来：原稿的封面信息都记作缺')
@@ -393,7 +393,8 @@ export async function coverGuard(
     .filter((p) => p.kind === 'cover')
     .map((p) => (byPage.get(p.page)?.lines ?? []).map((l) => clean(l.text)).join(''))
     .join('\u0001')
-  for (const it of orig.items) if (!coverText.includes(clean(it.text))) missing.push(`${it.from}「${it.text}」`)
+    .toLowerCase()
+  for (const it of orig.items) if (!coverText.includes(clean(it.text).toLowerCase())) missing.push(`${it.from}「${it.text}」`)
 
   // 2. 不编：每段字都有出处；编号、日期只认原稿
   const origPool = fold([...orig.pool, ...(input.extraPool ?? [])].join('\u0001'))
@@ -450,8 +451,8 @@ export async function coverGuard(
       const c = customHtml(e, p, input.profile.pages)
       const pl = byPage.get(p.page)
       if (!c || !pl) continue
-      const text = pl.lines.map((l) => clean(l.text)).join('')
-      const lost = [...new Set(htmlTokens(c.html, input.doc.meta).filter((t) => clean(t) && !text.includes(clean(t))))]
+      const text = pl.lines.map((l) => clean(l.text)).join('').toLowerCase()
+      const lost = [...new Set(htmlTokens(c.html, input.doc.meta).filter((t) => clean(t) && !text.includes(clean(t).toLowerCase())))]
       if (lost.length) overflow.push(`第 ${p.page} 页（自定义页面 ${c.key}）写了却没印出来（排到纸外被裁掉，或被盖住、隐藏）：${lost.map((t) => `「${short(t)}」`).join('、')}`)
     }
   } else if (pages.length && !input.profile) notes.push('没给档案：自定义页面里写了、却被裁掉的模板文字没核（原稿信息被裁掉照样记作缺）')

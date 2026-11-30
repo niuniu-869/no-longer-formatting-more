@@ -28,7 +28,7 @@ import { CSS_PX_PER_PT as U, toPt } from '../../units.ts'
 import type { CssParams } from '../css.ts'
 import { type BlockRenderer, type FlowItem, partClass, type RenderCtx } from '../flow.ts'
 import type { LayoutSpec } from '../layout.ts'
-import { browserImage, inlineImageSize } from './figure.ts'
+import { browserImage, captionInner, inlineImageSize } from './figure.ts'
 
 /** 续表要在续页写表题的表（见文件开头）。 */
 export const CONT_CLASS = 'nlfm-cont'
@@ -68,7 +68,8 @@ export const table: BlockRenderer<Table> = {
   },
   flow(b, ctx) {
     const items: FlowItem[] = []
-    if (b.caption) items.push({ id: b.caption.id, part: '表题', tag: 'p', inner: ctx.inline(b.caption.content), texts: [{ id: b.caption.id, text: inlineText(b.caption.content) }] })
+    const useSep = Boolean(ctx.spec.styles.get('表题')?.explicitLabelGap)
+    if (b.caption) items.push({ id: b.caption.id, part: '表题', tag: 'p', inner: captionInner(b.caption.content, ctx.inline, useSep), texts: [{ id: b.caption.id, text: inlineText(b.caption.content) }] })
     if (b.unit) items.push({ id: b.unit.id, part: '表格', tag: 'p', inner: ctx.inline(b.unit.content), texts: [{ id: b.unit.id, text: inlineText(b.unit.content) }] })
     if (b.rows.length) items.push(body(b, ctx))
     for (const n of b.notes) items.push({ id: n.id, part: '表注', tag: 'p', inner: ctx.inline(n.content), texts: [{ id: n.id, text: inlineText(n.content) }] })

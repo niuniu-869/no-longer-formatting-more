@@ -105,11 +105,11 @@ describe('三个功能三套排列', () => {
       expect(t).not.toMatch(/\d+(\.\d+)? ?磅/)
     }
   })
-  it('引擎的提醒收在“排版提醒”里，原话照列', () => {
+  it('引擎的提醒收在“排版与导出提醒”里，原话照列', () => {
     const s = autoDone()
     const t = text(html({ ...s, output: { ...s.output!, warnings: ['声明页排到了下边距里'] } }))
-    expect(t).toContain('排版提醒1条')
-    expect(text(html({ ...s, output: { ...s.output!, warnings: [] } }))).not.toContain('排版提醒')
+    expect(t).toContain('排版与导出提醒1条')
+    expect(text(html({ ...s, output: { ...s.output!, warnings: [] } }))).not.toContain('排版与导出提醒')
   })
   it('卡住了：顶上写哪一步、为什么', () => {
     expect(text(html({ ...autoDone(), error: '认结构没做成：subagent limit reached' }))).toContain('认结构没做成')

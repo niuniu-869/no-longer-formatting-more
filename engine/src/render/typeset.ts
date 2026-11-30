@@ -304,10 +304,17 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
       if (!calibration.converged) warnings.push(`校准 ${calibration.rounds} 遍没有收敛，偏差见 calibration.residuals`)
       const env: Env = { spec, params: calibration.params, fonts: opts.fonts, printer, workDir, warn: (s) => void (warnings.includes(s) || warnings.push(s)) }
       const alignCss = titleAlignCss([...fp, ...mp])
-      const titleCss = `${titleFontCss([...fp, ...mp], spec, opts.fonts, env.warn)}\n${titleShiftCss(fp, spec, calibration.params)}${alignCss ? `\n${alignCss}` : ''}${profile.css ? `\n${profile.css}` : ''}`
+      const titleCss = `${titleFontCss([...fp, ...mp], spec, opts.fonts, env.warn)}\n${titleShiftCss(fp, spec, calibration.params, calibration.residuals)}${alignCss ? `\n${alignCss}` : ''}${profile.css ? `\n${profile.css}` : ''}`
 
-      // 封面、声明页：定版页，排、量、修
-      const cv = coverPlan?.pages ? await runCover(coverPlan, spec.paper, opts.fonts, printer, workDir) : undefined
+      // 封面声明页与正文部分互不依赖，并发在同浏览器两个标签页中排版；用 allSettled 等待两者都结束后再抛错，防止 finally 提前删除 workDir
+      const [cvRes, mainRes] = await Promise.allSettled([
+        coverPlan?.pages ? runCover(coverPlan, spec.paper, opts.fonts, printer, workDir) : Promise.resolve(undefined),
+        mp.length ? runGroup(env, 'main', 'main', mp, titleCss) : Promise.resolve(undefined),
+      ])
+      if (cvRes.status === 'rejected') throw cvRes.reason
+      if (mainRes.status === 'rejected') throw mainRes.reason
+      const cv = cvRes.value
+      const mainRun = mainRes.value
       if (cv && !cv.converged) warnings.push(`封面声明页的位置校准 ${cv.rounds} 遍没有收敛，偏差见 cover.residuals`)
       if (cv) warnings.push(...cv.warnings)
       const coverRun: GroupRun | undefined =
@@ -327,10 +334,7 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
               genMissing: [],
             }
           : undefined
-
-      // 正文部分：先排，量出各标题的页码
-      const mainRun = mp.length ? await runGroup(env, 'main', 'main', mp, titleCss) : undefined
-      const mainSlots = mainRun ? sequenceGroup(layoutOf(mainRun, spec)) : []
+      const mainSlots = mainRun ? sequenceGroup(layoutOf(mainRun, spec, profile)) : []
       const mainSeq = new Map(mainSlots.filter((s) => s.source !== undefined).map((s) => [s.source!, s.seq]))
       const pageLabel = new Map<string, string>()
       for (const e of mainRun?.entries ?? []) {
@@ -391,7 +395,7 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
       // 双面印刷：主体部分从右页（奇数页）起
       const recto: PageGroup[] = findItem(profile, '全文', '单双面')?.value === '双面' ? ['main'] : []
       const slots = concatGroups(
-        runs.map((r) => ({ layout: r.layout ?? layoutOf(r, spec), slots: r === mainRun ? mainSlots : sequenceGroup(r.layout ?? layoutOf(r, spec)) })),
+        runs.map((r) => ({ layout: r.layout ?? layoutOf(r, spec, profile), slots: r === mainRun ? mainSlots : sequenceGroup(r.layout ?? layoutOf(r, spec, profile)) })),
         { recto },
       )
       const runOf = (g: PageGroup) => runs.find((r) => r.group === g)!
@@ -527,7 +531,8 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
             ...(header.length ? { header } : {}),
             ...(texts ? { texts } : {}),
             ...(number ? { number, ...(align && align !== pn!.align ? { numberAlign: align } : {}) } : {}),
-            rule: withHeader,
+            // 封面、声明页以及无页眉文字的页不画页眉横线，杜绝封面顶部误渗页眉底线
+            rule: withHeader && s.group !== 'cover' && kind !== 'declaration' && header.length > 0,
           }
         })
 
@@ -720,7 +725,7 @@ export async function typeset(doc: Doc, profile: Profile, opts: RenderOptions): 
         leftOut,
         review,
       }
-    })
+    }, opts.printer)
   } finally {
     if (own) fs.rmSync(workDir, { recursive: true, force: true })
   }
@@ -924,13 +929,14 @@ function titleAlignCss(parts: readonly Prepared[]): string {
   return [...new Set(parts.filter((p) => p.titleAlign).map((p) => `.p-h1.${alignClass(p.part.kind)}{text-align:${p.titleAlign};text-indent:0}`))].join('\n')
 }
 
-/** 摘要标题的位置和章标题不同时：上边距多加两者之差（章标题的基线已校准，同一种排法平移多少基线就移多少）。 */
-function titleShiftCss(parts: readonly Prepared[], spec: LayoutSpec, params: CssParams): string {
+/** 摘要标题的位置和章标题不同时：上边距按章标题实际校准后的基线位置补偿，避免两次取整叠出 >0.06pt 偏差。 */
+function titleShiftCss(parts: readonly Prepared[], spec: LayoutSpec, params: CssParams, residuals: readonly Residual[] = []): string {
   const h1 = spec.styles.get('一级标题')
   if (h1?.position === undefined) return ''
+  const h1Actual = residuals.find((r) => r.what === 'pos 一级标题')?.measured ?? h1.position
   return parts
     .filter((p) => p.title && p.titlePosition !== undefined && p.titlePosition !== h1.position)
-    .map((p) => `.p-h1.${shiftClass(p.part.kind)}{padding-top:${(params.padTop['一级标题'] ?? 0) + Math.round((p.titlePosition! - h1.position!) * U)}px}`)
+    .map((p) => `.p-h1.${shiftClass(p.part.kind)}{padding-top:${(params.padTop['一级标题'] ?? 0) + Math.round((p.titlePosition! - h1Actual) * U)}px}`)
     .join('\n')
 }
 
@@ -993,17 +999,25 @@ async function runGroup(env: Env, group: PageGroup, name: string, parts: Prepare
   return { group, parts, items, itemPart, html, pdf, pages, entries, hits: m.hits, gen, genMissing: m.missing }
 }
 
-/** 一段里各部分从第几页开始、要不要从奇数页开始（看它第一项的样式）。 */
-function layoutOf(r: GroupRun, spec: LayoutSpec): GroupLayout {
+/** 一段里各部分从第几页开始、要不要从奇数页开始（先看该部分自己的起始规则，没写才看它第一项的样式）。 */
+function layoutOf(r: GroupRun, spec: LayoutSpec, profile: Profile): GroupLayout {
   return {
     group: r.group,
     pages: r.pages.length,
-    parts: r.parts.map((_, k) => {
+    parts: r.parts.map((pp, k) => {
       const first = r.itemPart.indexOf(k)
       const shown = r.entries.findIndex((e, j) => r.itemPart[j] === k && e.segments.length)
+      const ownPart = TITLE_PART[pp.part.kind]
+      const ownStart = ownPart ? findItem(profile, ownPart, '起始规则')?.value : undefined
+      const odd =
+        ownStart === 'odd-page' || ownStart === 'odd'
+          ? true
+          : ownStart === 'page' || ownStart === 'new-page' || ownStart === 'any'
+            ? false
+            : first >= 0 && startsPage(r.items[first]!, spec) && spec.styles.get(r.items[first]!.part)?.start === 'odd-page'
       return {
         ...(shown >= 0 ? { start: r.entries[shown]!.segments[0]!.page } : {}),
-        odd: first >= 0 && startsPage(r.items[first]!, spec) && spec.styles.get(r.items[first]!.part)?.start === 'odd-page',
+        odd,
       }
     }),
   }

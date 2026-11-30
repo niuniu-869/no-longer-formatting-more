@@ -33,6 +33,8 @@ export interface TextStyle {
   pitch: number
   /** 编号和题名之间的空白，pt（档案“分隔符”；没写取一个字宽）。 */
   labelGap: number
+  /** 档案里显式写了该部位的“分隔符”宽度（用于图题/表题按规范拉开序号与题名间距）。 */
+  explicitLabelGap?: boolean
   /** 排在页首时首行基线的位置（另起页的部位用），pt。 */
   position?: number
   /** 另起页规则。 */
@@ -163,6 +165,16 @@ export function resolveLayout(profile: Profile, required: readonly PartName[] = 
     const startIt = findItem(profile, part, '起始规则')
     const latin = findItem(profile, part, '西文字体')
     const sepIt = findItem(profile, part, '分隔符')
+    const parsedSepGap = (() => {
+      if (!sepIt || size === undefined) return undefined
+      const numeric = itemIndentPt(sepIt, size)
+      if (numeric !== undefined) return numeric
+      const desc = `${String(sepIt.value ?? '')} ${sepIt.say ?? ''}`
+      if (/空\s*(?:一|1)\s*个?\s*(?:汉字符|全角|汉字|字)/.test(desc)) return size
+      if (/空\s*(?:二|两|2)\s*个?\s*(?:汉字符|全角|汉字|字)/.test(desc)) return 2 * size
+      if (/空\s*(?:半|0\.5)\s*个?\s*(?:汉字符|汉字|字)|空\s*(?:一|1)\s*个?\s*(?:半角|英文)?(?:空格|字符|格)/.test(desc)) return 0.5 * size
+      return undefined
+    })()
     const style: TextStyle = {
       part,
       cjk: need(typeof font?.value === 'string' ? font.value : undefined, `${part}/字体`),
@@ -174,7 +186,8 @@ export function resolveLayout(profile: Profile, required: readonly PartName[] = 
       indent: indentIt && size !== undefined ? (itemIndentPt(indentIt, size) ?? 0) : 0,
       // 标题等没写行距的，取正文行距
       pitch: (pitchIt ? itemPt(pitchIt) : undefined) ?? bodyPitch,
-      labelGap: (sepIt && size !== undefined ? itemIndentPt(sepIt, size) : undefined) ?? size ?? 0,
+      labelGap: parsedSepGap ?? size ?? 0,
+      ...(parsedSepGap !== undefined ? { explicitLabelGap: true } : {}),
     }
     if (startIt?.value === 'page' || startIt?.value === 'odd-page') {
       style.start = startIt.value
@@ -267,6 +280,14 @@ export function resolveLayout(profile: Profile, required: readonly PartName[] = 
       const e = explicit(from, to)
       if (e) {
         gaps.push({ from, to, ...e })
+        continue
+      }
+      // 同一部位连续两块之间未显式写同部位段间距时（如 参考文献>参考文献），默认取本部位自身行距，
+      // 避免用 (X>正文)+(正文>X)-bodyPitch 反推把参考文献挤扁（如上交 9.5pt）或误拉成正文行距（如北大 19pt、复旦 20pt）
+      if (from === to) {
+        const ownPitch = styles.get(to)!.pitch
+        const value = Math.max(ownPitch, Math.round(styles.get(to)!.size * 0.9 * 100) / 100)
+        gaps.push({ from, to, value })
         continue
       }
       // 档案没写的一对：前一块“到正文”加上“正文到”后一块，再减去一个正文行距（两段都算进了一个正文行）

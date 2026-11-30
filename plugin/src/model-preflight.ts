@@ -603,7 +603,7 @@ export async function preflightSessionModel(
   }
 
   const { selection, explicit } = inspectSessionModelSelection(ctx, sessionId)
-  const catalog = await loadProviderCatalog(ctx)
+  const catalog = await loadProviderCatalog(ctx, { useCache: true })
   const accountGroup = catalog.groups.find((g) => g.id === 'deepseek-account' && g.models.length > 0)
   const officialGroup = catalog.groups.find((g) => g.id === 'deepseek-official' && g.models.length > 0)
 

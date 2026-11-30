@@ -277,6 +277,10 @@ export function canonicalPlace(it: Pick<FormatItem, 'part' | 'prop' | 'level' | 
     const n = it.level !== undefined && it.level >= 1 && it.level <= 4 ? it.level : slot ? BODY_HEADING_SLOT[slot] : undefined
     if (n) return { part: LEVEL_PART[n]!, prop: it.prop, why: `写在正文上${it.level ? `、级别 ${it.level}` : `、小名 ${it.slot}`}，说的是${LEVEL_PART[n]}，挪到${LEVEL_PART[n]}上` }
   }
+  // 写在“全文”上的行距（如“全文行距为固定值 20 磅”）：挪到正文/行距上，免得排版器用不上
+  if (it.part === '全文' && it.prop === '行距' && !it.slot && it.level === undefined) {
+    return { part: '正文', prop: '行距', why: '规范写全文行距，挪到正文/行距上驱动正文排版' }
+  }
   // 页边距、纸张这类整页的设置：小名写“正文部分、主体、全文”的就是这一项本身（冒烟真跑一所的左边距交成 slot=main，排版器用的是通行做法的 25 毫米）
   if (slot && (it.part === '页边距' || it.part === '纸张') && (CONTENT_SLOT.test(slot) || PAGE_ALL_SLOT.test(slot))) return { part: it.part, prop: it.prop, why: `小名 ${it.slot} 说的就是全文的${it.prop}，排版器只查不带小名的那一条` }
   if (slot && (it.part === '页码' || it.part === '页眉') && it.prop === '起始规则') return { part: it.part, prop: '起始规则', why: `${it.part}的起始规则排版器只查不带小名的那一条（去掉小名 ${it.slot}）` }

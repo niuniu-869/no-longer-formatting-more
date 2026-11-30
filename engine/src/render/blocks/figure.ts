@@ -10,11 +10,25 @@ import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { type Figure, inlineText } from '../../model.ts'
+import { type Figure, type Inline, inlineText } from '../../model.ts'
 import type { PartName } from '../../profile.ts'
 import { CSS_PX_PER_PT as U } from '../../units.ts'
 import { type BlockRenderer, esc, type FlowItem, partClass, UnsupportedError } from '../flow.ts'
 import type { LayoutSpec } from '../layout.ts'
+
+const CAPTION_SPLIT_RE = /^((?:图|表|Figure|Table|Fig\.?|Tab\.?)\s*[A-Z]?\s*\d+(?:[-.．]\d+)*)(?:[\s\u3000]+|(?=[A-Za-z\u4e00-\u9fff]))(\S[\s\S]*)$/i
+
+/** 当档案显式指定图题/表题的“分隔符”宽度时，将题注编号与题名用 <span class="sep"></span> 拉开精确间距（不改动文字内容）。 */
+export function captionInner(content: readonly Inline[], inline: (xs: readonly Inline[]) => string, useSep: boolean): string {
+  if (!useSep || !content.length) return inline(content)
+  const first = content[0]!
+  if (first.t !== 'text') return inline(content)
+  const trimmed = first.text.trimStart()
+  const m = CAPTION_SPLIT_RE.exec(trimmed)
+  if (!m) return inline(content)
+  const restHead: Inline = { ...first, text: m[2]! }
+  return `${esc(m[1]!)}<span class="sep"></span>${inline([restHead, ...content.slice(1)])}`
+}
 
 export const figure: BlockRenderer<Figure> = {
   kind: 'figure',
@@ -35,7 +49,8 @@ export const figure: BlockRenderer<Figure> = {
       img.push({ id: b.id, part: '图', tag: 'div', inner: `<img src="${esc(imageUrl(b.image.src))}" style="${style}" alt="">`, texts: [], box: true })
     }
     const notes = b.notes.map((n): FlowItem => ({ id: n.id, part: '图注', tag: 'p', inner: ctx.inline(n.content), texts: [{ id: n.id, text: inlineText(n.content) }] }))
-    const cap: FlowItem[] = b.caption ? [{ id: b.caption.id, part: '图题', tag: 'p', inner: ctx.inline(b.caption.content), texts: [{ id: b.caption.id, text: inlineText(b.caption.content) }] }] : []
+    const useSep = Boolean(s.styles.get('图题')?.explicitLabelGap)
+    const cap: FlowItem[] = b.caption ? [{ id: b.caption.id, part: '图题', tag: 'p', inner: captionInner(b.caption.content, ctx.inline, useSep), texts: [{ id: b.caption.id, text: inlineText(b.caption.content) }] }] : []
     const byPart: Record<string, FlowItem[]> = { 图: img, 图注: notes, 图题: cap }
     return figureParts(s).flatMap((p) => byPart[p]!)
   },

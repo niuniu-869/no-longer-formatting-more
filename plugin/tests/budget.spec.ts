@@ -76,7 +76,9 @@ describe('预算', () => {
     expect(agents.label!.timedOut.sort()).toEqual(['第一章 绪论', '第三章 案例分析与实证检验'].sort())
     expect(agents.label!.delivered).toBe(6)
     expect(agents.label!.rework).toBe(0)
-    expect(agents.read!.delivered).toBe(8)
+    // readPaper 已去除无下游消费的 LLM 子 agent，不再在 agents.read 上消耗并发名额
+    expect(agents.read?.started ?? 0).toBe(0)
+    expect(agents.read?.delivered ?? 0).toBe(0)
     expect(w.state.get().timeouts?.[0]).toContain('认结构')
     // 交了的段：标签就是子 agent 交的（标准答案）
     const rec = (await load<{ final: Record<string, string> }>(w, FILES.labels))!

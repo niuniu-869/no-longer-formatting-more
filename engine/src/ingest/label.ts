@@ -123,8 +123,10 @@ const FORM_TITLE = /(任务书|进度表|考核表?|记录表|申请表|评阅�
 /** 签字处：“指导教师（签名）”“年 月 日”（日期空着待填）。 */
 const SIGN_LINE = /签名|签字|签章|盖章|^[_\d]*年[_\d]*月([_\d]*日)?$/
 
-const KW_ZH = /^[【[]?关键[词字][】\]]?\s*([:：]|\s)/
-const KW_EN = /^[【[]?key\s*-?words?[】\]]?\s*([:：]|\s)/i
+const KW_ZH = /^[【[]?关\s*键\s*[词字][】\]]?\s*([:：]|\s+\S)/
+const KW_ZH_HEAD = /^[【[]?关\s*键\s*[词字][】\]]?\s*[:：]?$/
+const KW_EN = /^[【[]?key\s*-?\s*words?[】\]]?\s*([:：]|\s+\S)/i
+const KW_EN_HEAD = /^[【[]?key\s*-?\s*words?[】\]]?\s*[:：]?$/i
 
 const SIGN = SIGNATURE
 const DATE = /^[〇零一二三四五六七八九十○Ｏ\d]{4}年[〇零一二三四五六七八九十\d]{1,3}月([〇零一二三四五六七八九十\d]{1,3}日)?$/
@@ -355,8 +357,9 @@ export function labelBlocks(raw: readonly RawBlock[]): LabelResult {
       // 图下面的分图说明（“(a) 甲”“(b) 乙”）：图名可能在它们后面
       if (!isTable && subfig(k)) set(raw[k]!.id, 'figure-note', '紧跟在图后，分图说明“(a)…”')
       else if (!hasCap && cap(k)) {
-        // 后面紧跟着另一张同类的表或图：这是下一张的名字
-        if (shapeAt(k + 1) === shape || (isTable && unit(k + 1) && shapeAt(k + 2) === shape)) break
+        // 表格通常表题在表上方：后面紧跟着另一张表时，这是下一张表的名字；
+        // 图通常图题在图下方：连续多图（[图1, 图名1, 图2, 图名2]）时，图名1紧跟在图1后，应归属图1，不能让给后面的图2
+        if (isTable && (shapeAt(k + 1) === shape || (unit(k + 1) && shapeAt(k + 2) === shape))) break
         set(raw[k]!.id, isTable ? 'table-caption' : 'figure-caption', `紧挨在${isTable ? '表格' : '图'}后，形如表名/图名`)
         hasCap = true
       } else if (source(k)) set(raw[k]!.id, isTable ? 'table-source' : 'figure-source', `紧跟在${isTable ? '表格' : '图'}后，“资料来源：”`)
@@ -376,10 +379,12 @@ export function labelBlocks(raw: readonly RawBlock[]): LabelResult {
   let appendixSeen = false
   let zoneBody = 0 // 当前部分里已有几段正文
   let abstractKeywordsSeen = false
+  let expectKw: 'zh' | 'en' | undefined
   const enter = (z: Zone) => {
     zone = z
     zoneBody = 0
     abstractKeywordsSeen = false
+    expectKw = undefined
   }
 
   /** 正文里的标题。返回 true 表示已经处理（有把握或待定）。 */
@@ -508,7 +513,7 @@ export function labelBlocks(raw: readonly RawBlock[]): LabelResult {
       if (f.styleLevel === 1) return false
       if (f.b.table || f.b.image || f.b.clues.shape === 'table' || f.b.clues.shape === 'image') return false
       if (anchorOf(f) || otherPartOf(f) || fieldOrDate(f) || sure[f.b.id] === 'toc-entry') return false
-      if (f.b.clues.textbox) continue
+      if (decided.has(f.b.id) || f.b.clues.textbox) continue
       // 模板封面上的提示（“（注：……。）”“说明：……。”）不算
       if (f.len >= 40 && SENT_END.test(f.t) && /[，,]/.test(f.t) && !/^[（(【[]|^(注|说明|提示|备注)/.test(f.t)) return true
     }
@@ -565,20 +570,59 @@ export function labelBlocks(raw: readonly RawBlock[]): LabelResult {
       enter('lists')
       return
     }
-    // 4. 关键词
-    const lead = f.text.trimStart()
+    // 4. 关键词（含独立成行的“关键词”/“Keywords”标题及其紧随的关键词内容行，绝不落成第一章）
+    const lead = f.text.trim()
     if (KW_ZH.test(lead)) {
+      expectKw = undefined
       if (zone === 'abstract-zh' || zone === 'abstract-en') abstractKeywordsSeen = true
       return set(id, 'keywords', '以“关键词”开头')
     }
+    if (KW_ZH_HEAD.test(lead)) {
+      expectKw = 'zh'
+      if (zone === 'abstract-zh' || zone === 'abstract-en') abstractKeywordsSeen = true
+      return set(id, 'keywords', '独立成行的“关键词”标题')
+    }
     if (KW_EN.test(lead)) {
+      expectKw = undefined
       if (zone === 'abstract-zh' || zone === 'abstract-en') abstractKeywordsSeen = true
       return set(id, 'keywords-en', '以“Key words”开头')
+    }
+    if (KW_EN_HEAD.test(lead)) {
+      expectKw = 'en'
+      if (zone === 'abstract-zh' || zone === 'abstract-en') abstractKeywordsSeen = true
+      return set(id, 'keywords-en', '独立成行的“Keywords”标题')
+    }
+    if (expectKw) {
+      const want = expectKw
+      expectKw = undefined
+      const looksHeading =
+        f.styleLevel !== undefined ||
+        strongLevel(f.disp, decimal) !== undefined ||
+        CN_ENUM.test(f.disp) ||
+        /^\d{1,2}[.．、]\s*\S/.test(f.disp)
+      if (!looksHeading && f.len > 0 && f.len <= 200 && !/[。！？!?]$/.test(f.t)) {
+        if (zone === 'abstract-zh' || zone === 'abstract-en') abstractKeywordsSeen = true
+        return set(id, want === 'zh' ? 'keywords' : 'keywords-en', `紧跟独立“${want === 'zh' ? '关键词' : 'Keywords'}”标题的关键词列表`)
+      }
     }
 
     // 文档开头唯一的 H1 大标题（后续用 H2 起章）：即使后面无封面直接进正文，这一行也按论文题目归封面，不当第一章
     if (k === docTitleIdx) {
       return set(id, 'cover', '文档开头唯一的 1 级标题样式，按论文题目归封面')
+    }
+
+    // 紧挨在英文摘要（Abstract）之前的独立“Title”/“English Title”+ 英文题目行：归入正文待装配时并入英文摘要并提取 meta.titleEn，绝不当成正文新章
+    if (
+      /^(?:english\s*)?title\s*[:：]?$|^英文(?:论文)?(?:题目|标题)\s*[:：]?$/i.test(f.text.trim()) &&
+      feats.slice(k + 1, k + 4).some((nx) => anchorOf(nx) === 'abstract-en-title')
+    ) {
+      set(id, 'body', '紧挨英文摘要前的英文题目标签，不当作正文新章')
+      for (let j = k + 1; j < Math.min(feats.length, k + 4); j++) {
+        const nx = feats[j]!
+        if (anchorOf(nx) === 'abstract-en-title') break
+        if (!decided.has(nx.b.id)) set(nx.b.id, 'body', '紧挨英文摘要前的英文题目文本')
+      }
+      return
     }
 
     // 一级标题（不是部分的标题）：不在附录里时就是新的一章，不管前面在哪个部分

@@ -244,7 +244,7 @@ function Notes({ state }: { state: SessionState }) {
   const notes = [...(state.timeouts ?? []).map((t) => humanizeSlipText(t) ?? t), ...(state.output?.warnings ?? [])]
   if (!notes.length) return null
   return (
-    <Group title={`排版提醒${notes.length}条`} right="点开看" initiallyOpen={false}>
+    <Group title={`排版与导出提醒${notes.length}条`} right="点开看" initiallyOpen={false}>
       <ul className={css.notes} data-nlfm-notes="">
         {notes.map((n, i) => <li key={i}>{n}</li>)}
       </ul>
@@ -1650,7 +1650,7 @@ export function PagePreview({
   useEffect(() => {
     if (!located) return
     setPage(Math.min(pages, Math.max(1, located.spot.page)))
-    stage.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+    stage.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
   }, [located?.seq, pages])
   useEffect(() => {
     const el = scroller.current

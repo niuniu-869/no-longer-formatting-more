@@ -157,7 +157,15 @@ export function measureSample(
     page: number
     width: number
     height: number
-    lines: readonly { part?: string; baseline: number; size: number; bold: boolean; line: { font: string }; furniture?: boolean; inside?: string }[]
+    lines: readonly {
+      part?: string
+      baseline: number
+      size: number
+      bold: boolean
+      line: { font: string; runs?: readonly { font: string; text: string; space?: boolean }[] }
+      furniture?: boolean
+      inside?: string
+    }[]
     images?: readonly { top: number; bottom: number; part?: string }[]
   }[],
   map: Parameters<Engine['layoutStats']>[0],
@@ -171,11 +179,17 @@ export function measureSample(
     const ls = lines.filter((l) => l.part === part)
     const pitch = mode((st.pitch[part] ?? []).map(r1))
     const pos = mode((st.position[part] ?? []).map(r1))
+    // 编号标题（2.1 / 2.1.1.1）与带点导引线的目录行里，整行众数字体常被西文字体（ArialMT/TimesNewRomanPSMT）抢走；
+    // 中文部位优先只从含汉字的 run 里统计中文字体，避免把西文字体误当成该部位的中文字体。
+    const latinOnlyPart = part === '英文摘要' || part === '英文目录' || part === '页码'
+    const cjkRunFonts = latinOnlyPart
+      ? []
+      : ls.flatMap((l) => (l.line.runs ?? []).filter((r) => !r.space && /[\u4e00-\u9fff]/.test(r.text)).map((r) => r.font))
     parts[part] = {
       lines: ls.length,
       size: mode(ls.map((l) => r1(l.size))),
       bold: ls.filter((l) => l.bold).length * 2 > ls.length,
-      font: mode(ls.map((l) => l.line.font)),
+      font: cjkRunFonts.length ? mode(cjkRunFonts) : mode(ls.map((l) => l.line.font)),
       ...(pitch !== undefined ? { pitch } : {}),
       ...(pos !== undefined ? { firstBaseline: pos } : {}),
       ...(st.marginLeft[part] !== undefined ? { left: r1(st.marginLeft[part]!) } : {}),
@@ -286,13 +300,22 @@ export function measureSample(
 
 const sampleFont = (font: string | undefined): string | undefined => {
   if (!font) return undefined
-  if (/simsun|song|宋体/i.test(font)) return '宋体'
-  if (/simhei|hei|黑体/i.test(font)) return '黑体'
+  if (/simsun|song|宋体|noto\s*serif\s*cjk|source\s*han\s*serif|思源宋体|stsong|fz.*song/i.test(font)) return '宋体'
+  if (/simhei|hei|黑体|noto\s*sans\s*cjk|source\s*han\s*sans|思源黑体|stheiti|microsoft\s*yahei|msyh/i.test(font)) return '黑体'
   if (/kaiti|楷体/i.test(font)) return '楷体'
   if (/fangsong|仿宋/i.test(font)) return '仿宋'
-  if (/times|roman/i.test(font)) return 'Times New Roman'
+  if (/times|roman|tinos|liberation\s*serif|nimbus\s*roman|tex\s*gyre\s*termes/i.test(font)) return 'Times New Roman'
+  if (/^arial|arialmt|helvetica|liberation\s*sans/i.test(font)) return 'Arial'
   return font
 }
+
+const PURE_LATIN_FONT_RE = /^(?:times\s*new\s*roman|arial|helvetica|calibri|cambria|courier(?:\s*new)?|tinos|georgia|verdana|tahoma|symbol|liberation\s*(?:serif|sans))$/i
+const LATIN_ONLY_PARTS = new Set(['英文摘要', '英文目录', '页码'])
+
+/** 范文不该从整行众数推导加粗的部位（含行内加粗或分级加粗，统一按整部位判加粗只会造假告警）。 */
+const SAMPLE_SKIP_BOLD = new Set(['表内文字', '正文', '关键词', '目录', '英文目录'])
+/** 范文只对真正另起页或固定在页首/页脚的部位量 firstBaseline；正文已由 page.top（页边距/上边距）覆盖，不再重复造 body.position 与规范冲突。 */
+const SAMPLE_POSITION_PARTS = new Set(['一级标题', '页眉', '页码', '页脚', '中文摘要', '英文摘要', '目录', '英文目录', '参考文献'])
 
 /** 把量具已经认出的值直接变成格式项；范文数值不再经过子 agent 转写。 */
 export function sampleItems(s: SampleStats): FormatItem[] {
@@ -306,12 +329,17 @@ export function sampleItems(s: SampleStats): FormatItem[] {
     const x = p(part)
     if (!x) continue
     const src = (what: string, mode: number | string | boolean = 0): FormatItem['source'] => source(`范文中${part}${what}`, x.lines, mode)
-    const font = part === '参考文献' && /times|roman/i.test(x.font ?? '') ? '宋体' : sampleFont(x.font)
+    const rawFont = part === '参考文献' && /times|roman/i.test(x.font ?? '') ? '宋体' : sampleFont(x.font)
+    // 中文部位绝不把纯西文字体（Arial / Times New Roman 等）当成中文字体写入，否则会导致缺字回退宋体并击穿自查
+    const font = rawFont && !LATIN_ONLY_PARTS.has(part) && PURE_LATIN_FONT_RE.test(rawFont) ? undefined : rawFont
     if (font) add({ id: `${id}.font`, part: part as FormatItem['part'], prop: '字体', say: `${part}字体同范文`, value: font, unit: '无', source: src('字体', font), ...(part === '正文' ? { check: { metric: 'font', of: '正文', script: 'cjk', target: font } as const } : {}) })
     if (x.size !== undefined) add({ id: `${id}.size`, part: part as FormatItem['part'], prop: '字号', say: `${part}字号同范文`, value: x.size, unit: '磅', source: src('字号', x.size), check: { metric: 'font-size', of: part as never, target: x.size, tol: 0.3 } })
-    if (x.bold !== undefined && part !== '表内文字') add({ id: `${id}.bold`, part: part as FormatItem['part'], prop: '加粗', say: `${part}是否加粗同范文`, value: x.bold, unit: '无', source: src('加粗', x.bold), check: { metric: 'bold', of: part as never, target: x.bold } })
+    if (x.bold !== undefined && !SAMPLE_SKIP_BOLD.has(part)) add({ id: `${id}.bold`, part: part as FormatItem['part'], prop: '加粗', say: `${part}是否加粗同范文`, value: x.bold, unit: '无', source: src('加粗', x.bold), check: { metric: 'bold', of: part as never, target: x.bold } })
     if (x.pitch !== undefined) add({ id: `${id}.pitch`, part: part as FormatItem['part'], prop: '行距', say: `${part}行距同范文`, value: x.pitch, unit: '磅', source: src('行距', x.pitch), check: { metric: 'pitch', of: part as never, target: x.pitch, tol: 0.3 } })
-    if (x.firstBaseline !== undefined && !(part === '图注' && s.figureNoteOrder)) add({ id: `${id}.position`, part: part as FormatItem['part'], prop: '位置', say: `${part}位置同范文`, value: x.firstBaseline, unit: '磅', source: src('页首基线', x.firstBaseline), check: { metric: 'position', of: part as never, target: x.firstBaseline, tol: 0.6 } })
+    const skipTocMultiPagePos =
+      (part === '目录' && s.gaps['一级标题>目录'] !== undefined) ||
+      (part === '英文目录' && s.gaps['一级标题>英文目录'] !== undefined)
+    if (x.firstBaseline !== undefined && SAMPLE_POSITION_PARTS.has(part) && !skipTocMultiPagePos && !(part === '图注' && s.figureNoteOrder)) add({ id: `${id}.position`, part: part as FormatItem['part'], prop: '位置', say: `${part}位置同范文`, value: x.firstBaseline, unit: '磅', source: src('页首基线', x.firstBaseline), check: { metric: 'position', of: part as never, target: x.firstBaseline, tol: 0.6 } })
     if (part === '脚注' && x.size !== undefined) {
       add({ id: 'sample.fn.mark-size', part: '脚注', prop: '字号', slot: 'mark', say: '正文里的脚注标记字号同范文', value: x.size, unit: '磅', source: src('正文脚注标记字号', x.size), check: { metric: 'font-size', of: '脚注', target: x.size, tol: 0.3 } })
       add({ id: 'sample.fn.num-size', part: '脚注', prop: '字号', slot: 'num', say: '脚注前序号字号同范文', value: x.size, unit: '磅', source: src('脚注前序号字号', x.size), check: { metric: 'font-size', of: '脚注', target: x.size, tol: 0.3 } })
@@ -408,7 +436,7 @@ export function areaPrompt(o: { area: Area; spec: string; stats: string; vocab: 
     '  页码的页码格式：front:甲,main:乙（front 是摘要、目录这些前置部分，main 是正文和后面的部分），甲、乙取 upper-roman（大写罗马数字）、lower-roman（小写罗马数字）、arabic（阿拉伯数字）。',
     '  声明页的内容（part 声明页，prop 内容，slot 取 original 原创性声明、copyright 著作权使用声明、ai 人工智能工具声明）是那一份声明整页的模板文字，排版器逐行照排：每行写成“种类|文字”，种类取 T 标题、P 正文、H 小标题、K 楷体栏目名、S 签名栏、D 日期栏，行与行之间换行（如“T|学位论文原创性声明”换行“P|本人郑重声明……”换行“S|作者签名：”换行“D|日期：　年　月　日”）。只是记下规范对声明的要求（要签名、要日期、标题叫什么）的，不要用这三个 slot，prop 写“其他”。',
     '- 位置、线型一般要的是数（距纸边多远、线多粗），但表题、表注、图题、图注的上下相对位置例外（如“居表上方”“置表格左下方”“居图下方”“置图左下方”“图名之下”），prop 写“位置”、unit 写“无”、value 照抄原话；其余只写了文字说明的（“页码在页脚居中”“页眉线用文武线”“三线表”“英文参考文献中的期刊名和书名用斜体”），prop 写“其他”，value 照抄原话。',
-    '- 拿不准的：规范对这一项给了两种写法任选、前后两处说得不一样、或者说法含糊得定不下一个值，value 先写你认为最该用的那种，unsure 写一句拿不准在哪；有另一种取法时 altSay、altValue、altUnit 写另一种，altQuote 逐字抄另一种依据的原话（和 quote 是同一句就照抄 quote）。排版员会把这些汇总起来问用户一次。只报会改变排出来的样子的（字号、字体、加粗、对齐、行距、间距、编号和页码的写法这类）；字数、篇数、印刷装订这类排版管不着的不报。拿得准的，这几栏都留空字符串。规范给了一个范围不算拿不准。',
+    '- 拿不准的：规范对这一项给了两种写法任选、前后两处说得不一样、或者说法含糊得定不下一个值，value 先写你认为最该用的那种，unsure 写一句拿不准在哪；有另一种取法时 altSay、altValue、altUnit 写另一种，altQuote 逐字抄另一种依据的原话（和 quote 是同一句就照抄 quote）。排版员会把这些汇总起来问用户一次。只报会改变排出来的样子的（字号、字体、加粗、对齐、行距、间距、编号和页码的写法这类）；字数、篇数、印刷装订这类排版管不着的不报；封面/封皮/书脊/学位论文袋自身的版心尺寸只归封面或装订，不算正文页边距的拿不准；仅举例章号不同的同构编号（如 1.1.1.1 与 2.1.2.1）也不算拿不准。拿得准的，这几栏都留空字符串。规范给了一个范围不算拿不准。',
     '- level 只给分级的（如目录的第几级），其余写 0。slot 是同一部位同一属性分几处时的小名，只用小写英文字母、数字、连字符（如 title、label、cn、en），没有就空字符串。',
     '- 规范没写的不要为了补齐而编造；代码会用范文实测和 generic-cn 默认档案补齐。',
     '- 这几个部位规范一项都没写的：items 交空数组，在 notSpecified 里写理由，并逐字抄一句规范原话作依据（比如规范列出它管哪些内容的那一句）。规范写了的就交 items，notSpecified 不用填。',
@@ -562,6 +590,7 @@ function canonicalFontKey(v: unknown): string {
   if (/^(?:宋体|新宋体|宋体gb2312|宋体gbk|宋体sc|simsun|nsimsun|songti|songtisc|stsong|华文宋体)$/.test(raw)) return '宋体'
   if (/^(?:黑体|黑体gb2312|黑体gbk|黑体sc|simhei|heiti|heitisc|stheiti|华文黑体)$/.test(raw)) return '黑体'
   if (/^(?:timesnewroman|timesnewromanpsmt|times)$/.test(raw)) return 'timesnewroman'
+  if (/^(?:arial|arialmt|arialboldmt|arialbold)$/.test(raw)) return 'arial'
   return raw
 }
 
@@ -1010,8 +1039,49 @@ export function mergeAndCheckWithDefaults(e: Engine, byArea: ReadonlyMap<GroupId
   const mergedItems = convert(chosenItems)
   for (const { spec, sample } of collided) {
     const s = spec.source
-    if (!mergedItems.includes(spec) || s.kind !== 'spec' || !specSampleDiffer(e, spec, sample)) continue
-    conflicts.push({ id: spec.id, part: spec.part, say: spec.say, spec: spec.value, sample: sample.value, clause: s.ref.clause, quote: s.ref.quote })
+    if (!mergedItems.includes(spec) || s.kind !== 'spec') continue
+    // Word 模板读出来的 sample（word.has(sample)）停留在原始 Word 单位（如 3 厘米），绝不能拿换算成 PDF 基线后的 spec（如 99.36 磅）去硬比！
+    // 两者同为 Word 设置时用换算前的原始快照（rawSnap）在规范 Word 单位下比较；PDF 范文实测（!word.has(sample)）才与换算后的 PDF 基线比较。
+    if (word.has(sample)) {
+      const snap = rawSnap.get(spec)
+      const specCmp = snap ? ({ ...spec, prop: snap.prop, value: snap.value, unit: snap.unit } as FormatItem) : spec
+      if (!specSampleDiffer(e, specCmp, sample)) continue
+      const fmtVal = (v: FormatItem['value'], u: string): FormatItem['value'] => (u && u !== '无' && u !== '字号名' && u !== '其他' && typeof v === 'number' ? `${v} ${u}` : v)
+      conflicts.push({
+        id: spec.id,
+        part: spec.part,
+        say: spec.say,
+        spec: fmtVal(specCmp.value, specCmp.unit),
+        sample: fmtVal(sample.value, sample.unit),
+        clause: s.ref.clause,
+        quote: s.ref.quote,
+      })
+    } else {
+      if (!specSampleDiffer(e, spec, sample)) continue
+      // PDF 范文实测（!word.has(sample)）与 Word 换算基线（word.has(spec)）比对时，剔除三类已知的 PDF 粗量测伪影：
+      // 1) Word→基线换算本身的 1~2.5pt 字体度量微差（上边距、段前、段后）；
+      // 2) 跨图/跨表/跨页底留白量出的超大假段距（sample > 48pt 且 spec <= 32pt，如 正文>图题 165.9pt、正文>脚注 50pt）；
+      // 3) 单行一级标题量到下一元素的超大假行距（sample > 1.8 * spec）。
+      const specPt = e.itemPt(spec)
+      const samplePt = e.itemPt(sample)
+      if (word.has(spec) && specPt !== undefined && samplePt !== undefined) {
+        const diff = Math.abs(specPt - samplePt)
+        if ((spec.prop === '上边距' || spec.prop === '下边距' || spec.prop === '段前' || spec.prop === '段后') && diff < 2.5) continue
+        if (spec.prop === '行距' && diff < 1.5) continue
+        if ((spec.prop === '段前' || spec.prop === '段后') && samplePt > 48 && specPt <= 32) continue
+        if (spec.part === '一级标题' && spec.prop === '行距' && samplePt > specPt * 1.8) continue
+      }
+      const fmtVal = (v: FormatItem['value'], u: string): FormatItem['value'] => (u && u !== '无' && u !== '字号名' && u !== '其他' && typeof v === 'number' ? `${v} ${u}` : v)
+      conflicts.push({
+        id: spec.id,
+        part: spec.part,
+        say: spec.say,
+        spec: fmtVal(spec.value, spec.unit),
+        sample: fmtVal(sample.value, sample.unit),
+        clause: s.ref.clause,
+        quote: s.ref.quote,
+      })
+    }
   }
   // 引用标注是上标、字号写得和正文一样大：按 Word 印出来的上标字号排（P15 第 3 类，buildfix.ts 的 wordScriptSize）
   {
@@ -1257,9 +1327,10 @@ function stripAndBalanceQuotes(raw: string): string {
   return [...s].filter((_, i) => !dropIdx.has(i)).join('').trim()
 }
 
-/** 清理选项说法：去掉开头的“按/采用/使用”重复前缀与残缺半边引号；“模式一”这类抽象词附上具体值。 */
+/** 清理选项说法：去掉开头的“按/采用/使用”重复前缀、残缺半边引号与重复“号”字（如“五号号”→“五号”）；“模式一”这类抽象词附上具体值。 */
 export function cleanOptionSay(say: string, value?: unknown, prop?: string, unit?: string): string {
   let s = stripAndBalanceQuotes(say.trim().replace(/^(?:按|采用|使用|设为|取)\s*/, ''))
+    .replace(/([初一二三四五六七八])号号+/g, '$1号')
   if (/^(?:模式|方式|方案|样式|格式)\s*[一二三四五六1-6A-Da-d]$/.test(s) && value !== undefined) {
     const hv = humanizeValue(value, prop, unit)
     if (hv && hv !== s) s = `${s}（${hv}）`
@@ -1270,13 +1341,23 @@ export function cleanOptionSay(say: string, value?: unknown, prop?: string, unit
 /** 判断一条 unsure 是否属于可执行且值得打扰用户的真实排版分歧（剔除物理印刷色、纯自然语言套话伪二选一、规范排印残缺的范围猜测）。 */
 export function isActionableUnsure(u: Unsure): boolean {
   if (!u.alt) return false
-  // 1) 物理印刷/装订属性：PDF/Word 引擎不渲染，问用户二选一不会产生任何版面差异
-  if ((u.part === '封面' && u.prop === '颜色') || u.part === '装订' || u.part === '书脊') return false
+  // 1) 物理印刷/装订与纯写作字数属性：PDF/Word 引擎不渲染，问用户二选一不会产生任何版面差异
+  if ((u.part === '封面' && u.prop === '颜色') || u.part === '装订' || u.part === '书脊' || u.prop === '字数') return false
   const s1 = cleanOptionSay(u.say, u.value, u.prop, u.unit).trim()
   const s2 = cleanOptionSay(u.alt.say, u.alt.value, u.prop, u.alt.unit).trim()
   if (!s1 || !s2 || s1 === s2) return false
   // 2) 规范自身排印残缺（如 “1(1.5”）且已有通行默认取法时，静默落位到格式清单允许微调即可，不强行弹窗
   if (/排印残缺/.test(u.why) && /照范围取中/.test(s2)) return false
+  // 2b) 编号示例仅数字不同但结构完全同构（如 1.1.1.1 vs 2.1.2.1），或一侧只是另一侧的展开说明（如“第1章” vs “阿拉伯数字加‘第’‘章’二字：第1章、第2章……”）；避免误伤“1.1”与“1.1.1”这类真层级分歧
+  if (u.prop === '编号格式') {
+    const skel = (s: string) => s.replace(/\d+/g, 'N').replace(/[\s　]+/g, '')
+    if (/\d/.test(s1) && /\d/.test(s2) && skel(s1) === skel(s2)) return false
+    const c1 = s1.replace(/[\s　]+/g, '')
+    const c2 = s2.replace(/[\s　]+/g, '')
+    const isExplanationOf = (short: string, long: string) =>
+      short.length >= 2 && long.includes(short) && long.length >= short.length * 2 && /[：:，,、…加字例]/.test(long)
+    if (isExplanationOf(c1, c2) || isExplanationOf(c2, c1)) return false
+  }
   // 3) 伪二选一拦截：编号格式/其他/内容/顺序类若两项均为泛泛的中文长句原则（不含具体样式/编号范例），选哪个都不驱动引擎
   if (u.prop === '编号格式' || u.prop === '其他' || u.prop === '内容' || u.prop === '顺序') {
     const looksConcrete = (s: string) =>
@@ -1308,10 +1389,10 @@ export function dedupeAsks<T extends { id: string; title: string; detail: string
       }
       const modeMatch = joined.match(/(模式|方式|方案|样式|体制)\s*[一1A][\s\S]{0,60}?\1\s*[二2B]/)
       if (modeMatch) return `unsure:regime-${modeMatch[1]}`
-      // 同部位且引自规范同一原文条款的强耦合二选一（如“参考文献：”左顶格 vs “［参考文献］”居中）合并为一张套组卡
+      // 同部位且引自规范同一原文条款的强耦合二选一（如“参考文献：”左顶格 vs “［参考文献］”居中；或同条款 4 条页边距）合并为一张套组卡
       const partPrefix = /^([^「·：:的\s]{2,8})/.exec(a.title)?.[1]
       const quoteSame = /规范\s*\S+\s*写“([^”]{8,})”/.exec(a.detail)
-      if (partPrefix && quoteSame && a.options.length === 2 && /或/.test(quoteSame[1]!)) {
+      if (partPrefix && quoteSame && a.options.length === 2 && (/或/.test(quoteSame[1]!) || partPrefix === '页边距')) {
         return `unsure:coupled:${partPrefix}|${quoteSame[1]}`
       }
       if (a.options.length === 2) {

@@ -45,7 +45,8 @@ import { matchesFont } from '../fonts.ts'
 import { extractLines, type PageLines, type Rule } from '../measure/index.ts'
 import type { FlowEntry } from '../measure/stats.ts'
 import { normText, type PartKind } from '../model.ts'
-import { findItem, itemPt, itemSizePt, type Check, type FormatItem, type PartName, type Profile, type PropName, itemQueryKey, noteItemUse } from '../profile.ts'
+import { findItem, itemIndentPt, itemPt, itemSizePt, type Check, type FormatItem, type PartName, type Profile, type PropName, itemQueryKey, noteItemUse } from '../profile.ts'
+import type { PageInfo as TypesetPageInfo } from '../render/typeset.ts'
 import { isExcludedRunInLead } from '../runhead.ts'
 import { isRefContainerItalicItem } from '../render/ref-italic.ts'
 import { declKeysInText } from '../render/parts/declaration.ts'
@@ -74,6 +75,8 @@ export interface CheckOptions {
   mapOnly?: boolean
   /** 对照表由子 agent 认出。 */
   labeling?: 'map' | 'agent'
+  /** 排版器已知的逐页清单（pageTable）：有它时直接信任每页的 kind/group，blank 仍由检查器按页面内容实测。 */
+  pageTable?: readonly TypesetPageInfo[]
   /** 调试用：每条格式项量到的每一处（量值和位置）。 */
   trace?: (id: string, samples: { value: number | string | boolean; ok: boolean; where: CheckWhere }[]) => void
 }
@@ -105,7 +108,7 @@ export function checkPages(pages: readonly PageLines[], profile: Profile, opts: 
   const ids = new Set(profile.items.map((it) => it.id))
   const items = profile.items.map((it) => measurer(it.id.endsWith('.front') ? 'front' : ids.has(`${it.id}.front`) ? 'main' : 'all').check(it))
   const notices = documentNotices(pages)
-  const pageIssues = notices.some((n) => n.kind === 'no-text') ? [] : auditPages(lab, profile, items)
+  const pageIssues = notices.some((n) => n.kind === 'no-text') ? [] : auditPages(lab, profile, items, opts.pageTable)
   const summary = { pass: 0, fail: 0, unmeasured: 0 }
   for (const r of items) summary[r.status === 'pass' ? 'pass' : r.status === 'fail' ? 'fail' : 'unmeasured']++
   const parts: Record<string, number> = {}
@@ -237,9 +240,10 @@ function parseArabicPageNum(raw: string): number | undefined {
  * 5. 各部分先后顺序：对照“全文/顺序”（如目录排到了摘要前面）。
  * 注意遵守 SPEC 3.7：结果里只写页码、部位名和数值/格式类别，绝不抄录 PDF 里的正文文字。
  */
-function auditPages(lab: Labeled, profile: Profile, items: CheckResult[]): PageIssue[] {
+function auditPages(lab: Labeled, profile: Profile, items: CheckResult[], pageTable?: readonly TypesetPageInfo[]): PageIssue[] {
   const issues: PageIssue[] = []
   if (!lab.pages.length) return issues
+  const manifestByPage = pageTable?.length ? new Map(pageTable.map((x) => [x.page, x])) : undefined
   const order = resolveOrder(profile)
   let headerOn: Presence | undefined
   let pagenumOn: Presence | undefined
@@ -268,30 +272,34 @@ function auditPages(lab: Labeled, profile: Profile, items: CheckResult[]): PageI
   const roles: PageRole[] = lab.pages.map((p) => {
     const content = p.lines.filter((l) => !l.furniture)
     const contentRules = p.rules.filter((rl) => rl.top >= lab.geom.headerBelow && rl.top <= lab.geom.footerAbove)
-    const blank = content.length === 0 && p.images.length === 0 && contentRules.length === 0
+    const m = manifestByPage?.get(p.page)
+    // 空白页判定必须以 PDF 实测为准，不盲信排版器清单的 blank 标记，防止溢出内容或意外白页被漏检
+    const measuredBlank = content.length === 0 && p.images.length === 0 && contentRules.length === 0
+    const blank = measuredBlank
     const pagenum = p.lines.find((l) => l.part === '页码')
     const headers = p.lines.filter((l) => l.part === '页眉')
     const hasChapterContent = content.some((l) => l.part !== undefined && CHAPTER_CONTENT_PARTS.has(l.part))
-    let kind: PartKind | undefined
-    if (!blank) {
+    let kind: PartKind | undefined = m?.kind
+    if (!blank && !kind) {
       const nonTitle = content.filter((l) => !l.title)
       const sec = (nonTitle[0] ?? content[0])?.section
       const secKind = sectionToPartKind(sec)
       if (content.some((l) => l.part === '封面')) kind = 'cover'
       else if (content.some((l) => l.part === '声明页' || l.section === '声明页')) kind = 'declaration'
       else if (
+        // 声明页优先于封面正则识别：声明正文常同时含“学位论文”和“导师/作者”，若先走封面正则会把第2–3页声明误判为封面
+        p.page <= 8 &&
+        !pagenum &&
+        content.slice(0, 3).some((l) => /(原创性|独创性|著作权|版权使用|使用授权|承诺书|人工智能).{0,6}(声明|授权书|说明)|^承诺书$|^声明$/.test(l.text))
+      ) {
+        kind = 'declaration'
+      } else if (
         p.page <= 4 &&
         !pagenum &&
         content.some((l) => /(学位|毕业)论文/.test(l.text)) &&
         content.some((l) => /(指导教师|导师|论文作者|研究生|姓名|作者|专业|学院|学科|学号|培养单位)/.test(l.text))
       ) {
         kind = 'cover'
-      } else if (
-        p.page <= 8 &&
-        !pagenum &&
-        content.slice(0, 3).some((l) => /(原创性|独创性|著作权|版权使用|使用授权|承诺书|人工智能).{0,6}(声明|授权书|说明)|^承诺书$/.test(l.text))
-      ) {
-        kind = 'declaration'
       } else if (secKind) {
         kind = secKind
       } else if (
@@ -303,7 +311,7 @@ function auditPages(lab: Labeled, profile: Profile, items: CheckResult[]): PageI
         kind = 'cover'
       }
     }
-    const group: PageGroup = kind ? (order.group.get(kind) ?? (p.front ? 'front' : 'main')) : p.front ? 'front' : 'main'
+    const group: PageGroup = m?.group ?? (kind ? (order.group.get(kind) ?? (p.front ? 'front' : 'main')) : p.front ? 'front' : 'main')
     return { page: p.page, blank, front: !!p.front, hasChapterContent, ...(kind ? { kind } : {}), group, ...(pagenum ? { pagenum } : {}), headers }
   })
   // 声明页之前的无页码无页眉未归类页（如英文扉页、答辩委员会页）归入封面组
@@ -666,6 +674,32 @@ function auditPages(lab: Labeled, profile: Profile, items: CheckResult[]): PageI
       const fmtIt = findItem(profile, '页码', '起始规则') ?? findItem(profile, '页码', '页码格式')
       if (fmtIt) failItem(byId.get(fmtIt.id), uniq, msg, '页码不连续')
     }
+    if (!missingPn.length && !extraPn.length && !badSeqPages.length && hasAnyPageNum) {
+      const startIt = findItem(profile, '页码', '起始规则')
+      const sr = startIt ? byId.get(startIt.id) : undefined
+      if (sr && sr.status === 'unmeasured') {
+        const startText = `${String(startIt!.value ?? '')} ${startIt!.say ?? ''}`
+        const parsedOk = pagenumOn.read === undefined || pagenumOn.read.understood === true
+        const oddRequired = /从.*奇|右页/.test(startText)
+        const firstMainPage = seenNums.main[0]?.page
+        const firstAnyPage = seenNums.front[0]?.page ?? firstMainPage
+        const oddOk = !oddRequired || (firstMainPage !== undefined ? firstMainPage % 2 === 1 : firstAnyPage !== undefined && firstAnyPage % 2 === 1)
+        const startValOk =
+          (seenNums.main.length === 0 || seenNums.main[0]!.n === 1) &&
+          (seenNums.front.length === 0 || seenNums.front[0]!.n === 1) &&
+          !/从第?[2-9]|与正文连续编|统一连续编/.test(startText)
+        if (parsedOk && oddOk && startValOk) {
+          sr.status = 'pass'
+          sr.measured = '按起始规则核对通过'
+          sr.samples = roles.filter((r) => !r.blank).length
+          delete sr.why
+        } else if (!oddOk) {
+          failItem(sr, [firstMainPage ?? firstAnyPage ?? 1], '页码未从奇数页开始', '起始页为偶数页')
+        } else {
+          sr.why = '页码有无与连续性核对无误，但起始规则含未自动解析的条款，需人工核对'
+        }
+      }
+    }
   }
 
   // 6. 页眉：有无与排除项、存在性门槛
@@ -713,6 +747,27 @@ function auditPages(lab: Labeled, profile: Profile, items: CheckResult[]): PageI
         issues.push({ kind: 'extra-header', part: '页眉', prop: '起始规则', pages: extraHdr, message: msg })
         const startIt = findItem(profile, '页眉', '起始规则') ?? profile.items.find((x) => x.part === '页眉' && x.prop === '其他')
         if (startIt) failItem(byId.get(startIt.id), extraHdr, msg, '多出页眉')
+      }
+      if (!missingHdr.length && !extraHdr.length && hasAnyHeader) {
+        const startIt = findItem(profile, '页眉', '起始规则')
+        const sr = startIt ? byId.get(startIt.id) : undefined
+        if (sr && sr.status === 'unmeasured') {
+          const startText = `${String(startIt!.value ?? '')} ${startIt!.say ?? ''}`
+          const parsedOk = headerOn.read === undefined || headerOn.read.understood === true
+          const oddRequired = /从.*奇|右页/.test(startText)
+          const firstHdrPage = roles.find((r) => !r.blank && r.headers.length > 0)?.page
+          const oddOk = !oddRequired || (firstHdrPage !== undefined && firstHdrPage % 2 === 1)
+          if (parsedOk && oddOk) {
+            sr.status = 'pass'
+            sr.measured = '按起始规则核对通过'
+            sr.samples = roles.filter((r) => !r.blank).length
+            delete sr.why
+          } else if (!oddOk) {
+            failItem(sr, [firstHdrPage ?? 1], '页眉未从奇数页开始', '起始页为偶数页')
+          } else {
+            sr.why = '页眉有无核对无误，但起始规则含未自动解析的条款，需人工核对'
+          }
+        }
       }
     }
   }
@@ -835,6 +890,98 @@ class Measurer {
     return this.lab.pages.flatMap((p) => p.lines.filter((l) => l.part === part && (level === undefined || l.level === level)))
   }
 
+  /** 不分级的目录/英文目录检查项：排除已在档案里写了显式分级规则的级别，避免拿通则去否决分级规范（如 L1 用 Arial、通则用 Times New Roman）。 */
+  private excludeOverriddenLevels(lines: LLine[], part: PartName, prop: FormatItem['prop'], level?: number): LLine[] {
+    if (level !== undefined || !LEVELED.has(part)) return lines
+    const overridden = new Set(
+      this.profile.items.filter((it) => it.part === part && it.prop === prop && it.level !== undefined).map((it) => it.level!),
+    )
+    if (!overridden.size) return lines
+    return lines.filter((l) => l.level === undefined || !overridden.has(l.level as 1 | 2 | 3 | 4))
+  }
+
+  /** 实测关键词之间的分隔符是否符合规范（分号、逗号、顿号、空格）。 */
+  private checkKeywordSeparator(it: FormatItem): CheckResult | undefined {
+    if (it.part !== '关键词' || it.prop !== '分隔符') return undefined
+    const desc = `${String(it.value ?? '')} ${it.say ?? ''}`
+    const ALL_PUNCT_SEPS = [
+      { label: '分号', re: /[;；]/ },
+      { label: '逗号', re: /[,，]/ },
+      { label: '顿号', re: /、/ },
+    ] as const
+    const want = /分号|[;；]/.test(desc)
+      ? ALL_PUNCT_SEPS[0]
+      : /逗号|[,，]/.test(desc)
+        ? ALL_PUNCT_SEPS[1]
+        : /顿号|、/.test(desc)
+          ? ALL_PUNCT_SEPS[2]
+          : /空格|空白/.test(desc)
+            ? { label: '空格', re: /[\s\u3000]+/ }
+            : undefined
+    if (!want) return undefined
+    const base: CheckResult = { id: it.id, part: it.part, prop: it.prop, say: it.say, status: 'unmeasured', target: want.label }
+    const kwLines = this.lines('关键词').filter((l) => !l.furniture)
+    if (!kwLines.length) return { ...base, why: '这份 PDF 里没有认出“关键词”' }
+    // 按块拼接关键词文本（不人为插入空格，避免多行折行让“空格”分隔空过；跳过独立成行的“关键词”/“Keywords”纯标签行）
+    const byBlock = new Map<string, LLine[]>()
+    for (const l of kwLines) {
+      const k = l.block ?? `p${l.page}:${l.baseline}`
+      const arr = byBlock.get(k) ?? []
+      arr.push(l)
+      byBlock.set(k, arr)
+    }
+    const samples: Sample[] = []
+    let singleKwBlocks = 0
+    for (const ls of byBlock.values()) {
+      const raw = ls.map((l) => l.raw).join('').trim()
+      const stripped = raw.replace(/^[【[]?(?:关\s*键\s*[词字]|key\s*-?\s*words?)[】\]]?\s*[:：]?\s*/i, '').trim()
+      if (!stripped) continue
+      const tokens = want.label === '空格'
+        ? stripped.split(/[;；,，、]|[\s\u3000]+/).filter(Boolean)
+        : stripped.split(/[;；,，、]|[\s\u3000]{2,}/).filter(Boolean)
+      if (tokens.length < 2) {
+        singleKwBlocks++
+        continue
+      }
+      let ok: boolean
+      let measuredVal: string
+      if (want.label === '空格') {
+        const hasPunct = /[;；,，、]/.test(stripped)
+        const hasSpace = /[\s\u3000]/.test(stripped)
+        ok = !hasPunct && hasSpace
+        measuredVal = ok ? '空格分隔' : hasPunct ? '含标点分隔' : '未见空格'
+      } else {
+        const other = ALL_PUNCT_SEPS.find((s) => s.label !== want.label && s.re.test(stripped))
+        ok = want.re.test(stripped) && !other
+        measuredVal = ok ? `全为${want.label}` : other ? `混用${other.label}` : `未见${want.label}`
+      }
+      samples.push({
+        value: measuredVal,
+        dev: ok ? 0 : 1,
+        ok,
+        where: { page: ls[0]!.page, y: ls[0]!.baseline },
+      })
+    }
+    if (!samples.length) {
+      return { ...base, why: singleKwBlocks ? '关键词不足 2 个，无分隔符可量' : '这份 PDF 里没有认出关键词内容行' }
+    }
+    const bad = samples.filter((s) => !s.ok)
+    const worst = samples.reduce((a, b) => (b.dev > a.dev ? b : a))
+    return {
+      ...base,
+      status: bad.length ? 'fail' : 'pass',
+      measured: String(worst.value),
+      samples: samples.length,
+      ...(bad.length
+        ? {
+            failed: bad.length,
+            where: bad.slice(0, MAX_WHERE).map((s) => ({ page: s.where.page, y: r3(s.where.y) })),
+            why: `${samples.length} 处里有 ${bad.length} 处未统一使用${want.label}分隔，偏差最大的一处在第 ${worst.where.page} 页`,
+          }
+        : {}),
+    }
+  }
+
   /** 实测英文参考文献条目中期刊名/书名是否为局部斜体（有斜体片段且作者/题名保持正体）。 */
   private checkRefContainerItalic(it: FormatItem): CheckResult {
     const base: CheckResult = { id: it.id, part: it.part, prop: it.prop, say: it.say, status: 'unmeasured', target: '刊名/书名斜体，其余正体' }
@@ -909,6 +1056,8 @@ class Measurer {
     // 引用标注的位置写“照原稿”（asis）：上标、平排都照原稿，不判对错（就算以后给它写了量法也不量）
     if (it.part === '引用标注' && it.prop === '位置' && it.value === 'asis') return { ...base, why: '引用标注的位置照原稿（上标的、平排的都照原稿排），不判对错' }
     if (isRefContainerItalicItem(it)) return this.checkRefContainerItalic(it)
+    const kwSep = this.checkKeywordSeparator(it)
+    if (kwSep) return kwSep
     // 量法：档案里写了的用档案的；没写的按部位和属性推（defaults.ts），推出来的结果标 checkFrom: default
     const resolved = resolveCheck(it, this.profile)
     const c0 = resolved.check
@@ -1023,8 +1172,14 @@ class Measurer {
           return { samples, ...(samples.length ? {} : { why: '没有同一条脚注里上下相邻的正文行' }) }
         }
         const samples: Sample[] = []
+        const overriddenPitch =
+          level === undefined && LEVELED.has(c.of)
+            ? new Set(this.profile.items.filter((it) => it.part === c.of && it.prop === '行距' && it.level !== undefined).map((it) => it.level!))
+            : undefined
         this.adjacent((a, b) => {
           if (a.part !== c.of || b.part !== c.of) return
+          if (level !== undefined && b.level !== level) return
+          if (overriddenPitch && b.level !== undefined && overriddenPitch.has(b.level as 1 | 2 | 3 | 4)) return
           if (a.block === b.block || (!c.within && !this.hasGapItem(c.of, b.level))) samples.push(num(b.baseline - a.baseline, c.target, c.tol, { page: b.page, y: b.baseline }))
         })
         return { samples, ...(samples.length ? {} : { why: c.within ? `没有折成两行以上的“${c.of}”` : `没有两行以上的“${c.of}”` }) }
@@ -1061,12 +1216,44 @@ class Measurer {
       case 'lines-per-page': {
         if (c.metric === 'last-baseline' && c.of === '脚注') return this.lastBaselineOf(c.target, c.tol, c.of)
         const samples: Sample[] = []
-        for (const p of this.fullPages(c.of)) {
+        const full = this.fullPages(c.of)
+        for (const p of full) {
           const last = p.lines.at(-1)!
           if (c.metric === 'last-baseline') samples.push(num(last.baseline, c.target, c.tol, { page: p.page, y: last.baseline }))
           else samples.push(num(p.lines.length, c.target, c.tol, { page: p.page, y: last.baseline }))
         }
-        return { samples, ...(samples.length ? {} : { why: `没有整页都是“${c.of}”、且下一页也从“${c.of}”开始的页` }) }
+        // 多图/多节论文常没有“整页纯正文”的页，但只要某页末尾连排正文且下一页继续以正文续排，分页就真实落在下边距处，照量末行基线
+        let usedMixedFallback = false
+        if (!samples.length && c.metric === 'last-baseline') {
+          const pitch = Math.max(this.g.bodyPitch, 12)
+          for (const p of this.lab.pages) {
+            const els = this.seq.get(p.page) ?? []
+            if (els.length < 2) continue
+            const last = els.at(-1)!
+            const prev = els.at(-2)!
+            if (last.kind !== 'line' || last.l.part !== c.of || prev.kind !== 'line' || prev.l.part !== c.of) continue
+            const next = this.seq.get(p.page + 1)?.[0]
+            if (next?.kind !== 'line' || next.l.part !== c.of) continue
+            // 混排页（页内含标题或图）因段间距错开整行栅格，末行会自然落在 [target - pitch, target + 0.5*pitch] 版心下界缓冲带内；
+            // 仅当真正超出下边距盒或过早截断时才判不符，绝不把正常混排栅格偏移误报成下边距超界
+            const sameBlockWrap = last.l.block && next.l.block && last.l.block === next.l.block
+            const nearBottom = last.l.baseline >= c.target - 1.5 * Math.max(pitch, last.l.size * 1.4)
+            if (sameBlockWrap || nearBottom) {
+              usedMixedFallback = true
+              const lo = c.target - pitch - c.tol
+              const hi = c.target + 0.5 * pitch + c.tol
+              const ok = last.l.baseline >= lo - EPS && last.l.baseline <= hi + EPS
+              const dev = ok ? 0 : last.l.baseline > hi ? last.l.baseline - hi : lo - last.l.baseline
+              samples.push({ value: last.l.baseline, dev, ok, where: { page: p.page, y: last.l.baseline } })
+            }
+          }
+        }
+        return {
+          samples,
+          ...(samples.length
+            ? (usedMixedFallback ? { why: '无整页纯正文页，按混排页下界缓冲带（−1~+0.5 行距）核对' } : {})
+            : { why: `没有整页都是“${c.of}”、且下一页也从“${c.of}”开始的页` }),
+        }
       }
       case 'margin-left':
       case 'margin-right': {
@@ -1113,23 +1300,62 @@ class Measurer {
               if (l.part && CITE_SIZE_HOSTS.has(l.part)) for (const cite of citations(l)) samples.push(num(cite.size, c.target, c.tol, { page: l.page, y: l.baseline, x: cite.x0 }))
           return { samples, ...(samples.length ? {} : { why: '这份 PDF 里没有认出上标的引用标注' }) }
         }
-        const { lines, skipped } = this.ownTitled(this.lines(c.of, level), c.of, '字号')
+        const { lines: rawSizeLines, skipped } = this.ownTitled(this.lines(c.of, level), c.of, '字号')
+        const lines = this.excludeOverriddenLevels(rawSizeLines, c.of, '字号', level)
         samples.push(...this.sizeSamples(lines, c))
         return { samples, ...(samples.length ? (skipped ? { why: skipped } : {}) : { why: skipped ?? none(c.of) }) }
       }
       case 'font': {
-        const { lines: ls, skipped } = this.ownTitled(this.lines(c.of, level), c.of, c.script === 'cjk' ? '字体' : '西文字体')
+        const prop = c.script === 'cjk' ? '字体' : '西文字体'
+        const { lines: rawLs, skipped } = this.ownTitled(this.lines(c.of, level), c.of, prop)
+        const ls = this.excludeOverriddenLevels(rawLs, c.of, prop, level)
         const samples = fontSamples(ls, c, RUN_IN.has(c.of))
         const why = ls.length ? `“${c.of}”里没有${c.script === 'cjk' ? '汉字' : '西文或数字'}` : none(c.of)
         return { samples, ...(samples.length ? (skipped ? { why: skipped } : {}) : { why: skipped ?? why }) }
       }
       case 'bold': {
         const { lines, skipped } = this.ownTitled(this.lines(c.of, level), c.of, '加粗')
-        const samples = lines.map((l) => ({ value: l.bold, dev: l.bold === c.target ? 0 : 1, ok: l.bold === c.target, where: { page: l.page, y: l.baseline } }))
+        // 目录不分级加粗项：若该级已有显式分级的目录/加粗规则（如一级目录加粗），不拿不分级项去否决它
+        const explicitTocLevels =
+          level === undefined && (c.of === '目录' || c.of === '英文目录')
+            ? new Set(this.profile.items.filter((it) => it.part === c.of && it.prop === '加粗' && it.level !== undefined).map((it) => it.level!))
+            : undefined
+        // 正文/摘要/关键词等允许行内局部加粗（作者强调词、“关键词：”前缀）：当目标是不加粗时，仅当整块中非加粗文字占主体（≥50%）时才豁免块内的局部加粗行，避免误放行“整段错加粗只剩一处细体”
+        const mixedNormalBlocks = new Set<string>()
+        if (c.target === false && (RUN_IN.has(c.of) || c.of === '关键词')) {
+          const byBlock = new Map<string, LLine[]>()
+          for (const l of lines) {
+            if (!l.block) continue
+            const arr = byBlock.get(l.block) ?? []
+            arr.push(l)
+            byBlock.set(l.block, arr)
+          }
+          for (const [bid, bls] of byBlock) {
+            let totalInk = 0
+            let normalInk = 0
+            for (const l of bls) {
+              for (const r of l.line.runs) {
+                if (r.space) continue
+                const n = r.text.replace(/\s+/g, '').length
+                if (!n) continue
+                totalInk += n
+                if (!r.bold) normalInk += n
+              }
+            }
+            if (totalInk > 0 && normalInk >= totalInk * 0.5) mixedNormalBlocks.add(bid)
+          }
+        }
+        const filtered = lines.filter((l) => {
+          if (explicitTocLevels && l.level !== undefined && explicitTocLevels.has(l.level as 1 | 2 | 3 | 4)) return false
+          if (c.target === false && l.bold && l.block && mixedNormalBlocks.has(l.block)) return false
+          if (c.target === false && c.of === '关键词' && /^[【[]?关\s*键\s*[词字][】\]]?\s*[:：]?$|^[【[]?key\s*-?\s*words?[】\]]?\s*[:：]?$/i.test(l.text.trim())) return false
+          return true
+        })
+        const samples = filtered.map((l) => ({ value: l.bold, dev: l.bold === c.target ? 0 : 1, ok: l.bold === c.target, where: { page: l.page, y: l.baseline } }))
         return { samples, ...(samples.length ? (skipped ? { why: skipped } : {}) : { why: skipped ?? none(c.of) }) }
       }
       case 'align':
-        return this.align(c.of, c.target)
+        return this.align(c.of, c.target, undefined, level)
       case 'indent': {
         // 首行减同一页上第一行续行（以开引号、括号开头的行不拿来比：标点可能挤压）
         // 参考文献的序号是半角方括号，不会被挤压，照量（悬挂缩进的目标是负数：首行比续行靠左）
@@ -1164,6 +1390,20 @@ class Measurer {
         return this.formulaRight(c.target, c.tol)
       case 'starts-page': {
         const samples: Sample[] = []
+        const titled = TITLED[c.of]
+        if (titled) {
+          for (const p of this.lab.pages) {
+            const els = this.seq.get(p.page) ?? []
+            const titleEl = els.find((el) => el.kind === 'line' && el.l.title === titled)
+            if (titleEl?.kind !== 'line') continue
+            const first = els[0]
+            const atTop = first?.kind === 'line' && first.l === titleEl.l
+            const odd = p.page % 2 === 1
+            const ok = atTop && (c.target === 'any' || odd)
+            samples.push({ value: !atTop ? '不在页首' : odd ? 'odd' : 'even', dev: ok ? 0 : 1, ok, where: { page: p.page, y: titleEl.l.baseline } })
+          }
+          return { samples, ...(samples.length ? {} : { why: none(c.of) }) }
+        }
         for (const [, ls] of this.blocks) {
           const a = ls[0]!
           if (a.part !== c.of) continue
@@ -1206,6 +1446,8 @@ class Measurer {
       }
       case 'order':
         return this.orderMeasure(c)
+      case 'separator':
+        return this.separatorMeasure(c)
     }
   }
 
@@ -1501,10 +1743,18 @@ class Measurer {
     return out
   }
 
-  /** 对齐。pick 给了就只量它挑的块（部分的标题），不给量这一部位的块。 */
-  private align(part: string, target: string, pick?: (ls: LLine[]) => boolean): { samples: Sample[]; why?: string } {
+  /** 对齐。pick 给了就只量它挑的块（部分的标题），不给量这一部位的块；level 给了只量该级条目（如目录一级）。 */
+  private align(part: string, target: string, pick?: (ls: LLine[]) => boolean, level?: number): { samples: Sample[]; why?: string } {
     const g = this.g
     const samples: Sample[] = []
+    const isTocPart = part === '目录' || part === '英文目录'
+    const tocIndentOf = (lv?: number): number => {
+      if (!isTocPart || lv === undefined) return 0
+      const indentIt = findItem(this.profile, part as PartName, '首行缩进', { level: lv }) ?? findItem(this.profile, '目录', '首行缩进', { level: lv })
+      const sizeIt = findItem(this.profile, part as PartName, '字号', { level: lv }) ?? findItem(this.profile, '目录', '字号', { level: lv })
+      const size = sizeIt ? itemSizePt(sizeIt) : undefined
+      return indentIt && size !== undefined ? (itemIndentPt(indentIt, size) ?? 0) : indentIt ? (itemPt(indentIt) ?? 0) : 0
+    }
     const maxRunGap = (l: LLine): number => {
       const ink = l.line.runs.filter((r) => !r.space && r.text.trim()).sort((a, b) => a.x0 - b.x0)
       let m = 0
@@ -1566,6 +1816,7 @@ class Measurer {
     }
     for (const [, ls] of this.blocks) {
       if (pick ? !pick(ls) : ls[0]!.part !== part) continue
+      if (!pick && level !== undefined && ls[0]!.level !== level) continue
       // 不编号的标题（目次、摘要……）的对齐档案另写了的（slot 为 title），不算进章标题的对齐
       if (!pick && part === '一级标题' && ls[0]!.title && this.ownTitle(ls[0]!.title, '对齐')) continue
       ls.forEach((l, i) => {
@@ -1573,9 +1824,10 @@ class Measurer {
         const gap = maxRunGap(l)
         // 同一行中间空出 3 个字以上（如左右分栏的页眉、带大空白的行）不是居中也不是普通两端对齐（H1：以前报 target=center, measured=justify 却判 pass）
         const split = gap > 3 * l.size
+        const expectedLeft = g.left + (isTocPart ? tocIndentOf(l.level) : 0)
         let off: number
         if (lineTarget === 'center') off = (l.x0 + l.x1) / 2 - g.center
-        else if (lineTarget === 'left') off = l.x0 - g.left
+        else if (lineTarget === 'left') off = l.x0 - expectedLeft
         else if (lineTarget === 'right') off = l.x1 - g.right
         else {
           if (i === ls.length - 1) return // 两端对齐：段落末行不量
@@ -1818,6 +2070,64 @@ class Measurer {
       return { samples: [], why: `没有在同一页找到成对的“${c.of}”和“${anchorLabel}”` }
     }
     return { samples }
+  }
+
+  /**
+   * 标题序号与题名之间的分隔空白（如“空一个汉字符” = 1em）：
+   * 对带编号的标题首行，量序号片段末端的 x1 到题名首个非空片段 x0 的水平间距；
+   * 若序号和题名合在同一个 PDF run 内、靠全角/半角空格分隔，则按空格字数换算宽度。
+   */
+  private separatorMeasure(c: { of: PartName; target: number; tol: number }): { samples: Sample[]; why?: string } {
+    const samples: Sample[] = []
+    const CAPTION_PREFIX = /^(?:图|表|Figure|Table|Fig\.?|Tab\.?)\s*[A-Z]?\s*\d+(?:[-.．]\d+)*/i
+    const LABEL_PREFIX =
+      c.of === '图题' || c.of === '表题'
+        ? CAPTION_PREFIX
+        : /^(第[一二三四五六七八九十百\d]+章|附录\s*[A-Z\d]|[A-Z]\.\d+(?:\.\d+)*|\d{1,2}(?:\.\d{1,2}){0,3}[.．、]?(?![\d年])|[一二三四五六七八九十百]+[、.．]|[（(][一二三四五六七八九十百\d]+[)）])/
+    let unnumbered = 0
+    for (const [, ls] of this.blocks) {
+      const a = ls[0]!
+      if (a.part !== c.of) continue
+      const trimmed = a.raw.trimStart()
+      const m = LABEL_PREFIX.exec(trimmed)
+      if ((c.of === '一级标题' && isUnnumberedTitle(a.raw)) || !m || !trimmed.slice(m[0].length).trim()) {
+        unnumbered++
+        continue
+      }
+      const ink = a.line.runs.filter((r) => !r.space && r.text.trim()).sort((x, y) => x.x0 - y.x0)
+      if (!ink.length) continue
+      // 找到首个覆盖编号前缀的 run 边界
+      let acc = ''
+      let labelEndIdx = -1
+      const wantLen = m[0].replace(/\s+/g, '').length
+      for (let i = 0; i < ink.length; i++) {
+        acc += ink[i]!.text.replace(/\s+/g, '')
+        if (acc.length >= wantLen) {
+          labelEndIdx = i
+          break
+        }
+      }
+      if (labelEndIdx < 0) continue
+      if (acc.length === wantLen && labelEndIdx + 1 < ink.length) {
+        const gap = Math.max(0, ink[labelEndIdx + 1]!.x0 - ink[labelEndIdx]!.x1)
+        samples.push(num(gap, c.target, c.tol, { page: a.page, y: a.baseline, x: ink[labelEndIdx]!.x1 }))
+      } else {
+        // 编号和题名合并在同一个 PDF run 里时无法直接量两段边界间距：
+        // 仅当有明确无空白粘连（ws.length === 0 且要求有空距）或全角空格可精确换算（且非外来单 run 估算）时计入样本，避免对外来 PDF 单 run 空格误判
+        const afterLabel = a.raw.trimStart().slice(m[0].length)
+        const ws = /^[\s\u3000]+/.exec(afterLabel)?.[0] ?? ''
+        if (ws.length === 0) {
+          samples.push(num(0, c.target, c.tol, { page: a.page, y: a.baseline, x: a.x0 }))
+        } else if (this.hasMap) {
+          const fullSpaces = (ws.match(/\u3000/g) ?? []).length
+          const halfSpaces = ws.length - fullSpaces
+          const est = fullSpaces * a.size + halfSpaces * a.size * 0.5
+          samples.push(num(est, c.target, c.tol, { page: a.page, y: a.baseline, x: a.x0 }))
+        }
+      }
+    }
+    const why = !samples.length ? (unnumbered ? `本稿“${c.of}”均为不编号标题，无序号分隔可量` : `这份 PDF 里没有认出带编号的“${c.of}”`) : undefined
+    return { samples, ...(why ? { why } : {}) }
   }
 }
 

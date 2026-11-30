@@ -337,10 +337,10 @@ describe('5、7：时间和记账', () => {
     // 结果里告诉排版员下一步：缺的必需项、没拆完的部位不挡路（第一次真跑有一例一步步来把“缺脚注线长度”当成卡住，停在准备段）
     expect((r as { next?: string }).next).toMatch(/nlfm_loop/)
     expect((r as { next?: string }).next).toMatch(/missingForTypeset.*不挡路/)
-    // 第一次派拆格式之前，读入已经派出去了
+    // 读入阶段改为纯确定性引擎执行（不再派无效 read 子 agent），拆格式直接启动；各段起止正常记入 stage-timing.json
     await formatJobOf(w)?.done
-    expect(order.indexOf('read')).toBeGreaterThanOrEqual(0)
-    expect(order.indexOf('format')).toBeGreaterThan(order.indexOf('read'))
+    expect(order.includes('read')).toBe(false)
+    expect(order.indexOf('format')).toBeGreaterThanOrEqual(0)
     const t = (await load<StageTimings>(w, STAGE_TIMING_FILE))!
     expect(t.prepare!.ms).toBe(t.prepare!.endedAt - t.prepare!.startedAt)
     expect(t.prepare!.calls).toBe(1)

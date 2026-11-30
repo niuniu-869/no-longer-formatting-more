@@ -234,8 +234,12 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
           paras = { start: Number(m[1]), end: Number(m[2]) }
         }
         const r = docxFormat(file, { paras }) as Record<string, any>
-        const human = [`${file}：${r.sections.length} 节，${r.styles.length} 个样式，${r.paragraphs.length} 段，${r.tables.length} 张表`, ...r.sections.map((s: any) => `第 ${s.index} 节：${s.page.orientation}，页边距上 ${s.margins.topPt ?? '?'}pt / 下 ${s.margins.bottomPt ?? '?'}pt，页眉 ${s.margins.headerPt ?? '?'}pt，页脚 ${s.margins.footerPt ?? '?'}pt`), ...r.paragraphs.slice(0, 20).map((p: any) => `${p.index}. ${p.style?.name ?? '（无样式）'}：${String(p.text).slice(0, 40)}`)].join('\n')
-        print(human, r)
+        if (values.out) {
+          fs.mkdirSync(path.dirname(path.resolve(values.out)), { recursive: true })
+          fs.writeFileSync(values.out, JSON.stringify(r, null, 2), 'utf8')
+        }
+        const human = [`${file}：${r.sections.length} 节，${r.styles.length} 个样式，${r.paragraphs.length} 段，${r.tables.length} 张表${values.out ? `（已写入 ${values.out}）` : ''}`, ...r.sections.map((s: any) => `第 ${s.index} 节：${s.page.orientation}，页边距上 ${s.margins.topPt ?? '?'}pt / 下 ${s.margins.bottomPt ?? '?'}pt，页眉 ${s.margins.headerPt ?? '?'}pt，页脚 ${s.margins.footerPt ?? '?'}pt`), ...r.paragraphs.slice(0, 20).map((p: any) => `${p.index}. ${p.style?.name ?? '（无样式）'}：${String(p.text).slice(0, 40)}`)].join('\n')
+        print(human, values.out ? { file, out: values.out, sections: r.sections.length, styles: r.styles.length, paragraphs: r.paragraphs.length, tables: r.tables.length } : r)
         return 0
       }
       case 'measure-page': {

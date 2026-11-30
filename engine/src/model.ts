@@ -734,6 +734,41 @@ export function assemble(raw: readonly RawBlock[], labels: Readonly<Record<strin
     if (level) {
       const s = splitHeadingLabel(b.content, b.clues.numbering)
       part.blocks.push({ kind: 'heading', id: b.id, level, ...(s.label ? { label: s.label } : {}), content: s.content })
+      // 若英文摘要前紧邻着期刊稿末尾的“Title”+英文题目段（落在前一部分末尾），将其移入英文摘要并提取 meta.titleEn，避免残留到参考文献末尾
+      if (r === 'abstract-en-title' && parts.length >= 2) {
+        const prev = parts[parts.length - 2]!
+        const tail: Block[] = []
+        while (tail.length < 2 && prev.blocks.length > 0) {
+          const last = prev.blocks.at(-1)!
+          if (last.kind !== 'paragraph' || last.role !== 'body') break
+          const txt = inlineText(last.content).trim()
+          const isTitleLabel = /^(?:english\s*)?title\s*[:：]?$|^英文(?:论文)?(?:题目|标题)\s*[:：]?$/i.test(txt)
+          const isEnTitleLine = tail.length === 0 && /[A-Za-z]{4}/.test(txt) && !/[\u4e00-\u9fff]/.test(txt) && txt.length <= 240
+          if (isTitleLabel) {
+            tail.unshift(prev.blocks.pop()!)
+            break
+          }
+          if (isEnTitleLine) {
+            // 仅当前面紧跟着“Title”标签才吸走这一行，防止误吸英文参考文献末尾行
+            const beforeLast = prev.blocks.at(-2)
+            const beforeTxt = beforeLast?.kind === 'paragraph' && beforeLast.role === 'body' ? inlineText(beforeLast.content).trim() : ''
+            if (/^(?:english\s*)?title\s*[:：]?$|^英文(?:论文)?(?:题目|标题)\s*[:：]?$/i.test(beforeTxt)) {
+              tail.unshift(prev.blocks.pop()!)
+              continue
+            }
+          }
+          break
+        }
+        for (const tb of tail) {
+          part.blocks.push(tb)
+          if (tb.kind === 'paragraph') {
+            const txt = inlineText(tb.content).trim()
+            if (!/^(?:english\s*)?title\s*[:：]?$|^英文(?:论文)?(?:题目|标题)\s*[:：]?$/i.test(txt) && !meta.titleEn) {
+              meta = { ...meta, titleEn: txt }
+            }
+          }
+        }
+      }
       continue
     }
     switch (r) {
@@ -819,7 +854,8 @@ export function assemble(raw: readonly RawBlock[], labels: Readonly<Record<strin
           const x = raw[j]!
           const xr = role(x)
           if (xr === 'figure-caption') {
-            if (f.caption || nextIs(raw, j, labels, 'figure')) break
+            // 图题默认在图下方：本图尚无图题时直接绑定，避免连续多图（图1+图名1+图2+图名2）向后错位一位
+            if (f.caption) break
             f.caption = { id: x.id, content: prependNumbering(x.content, x.clues.numbering) }
           } else f.notes.push({ id: x.id, role: xr === 'figure-source' ? 'source' : 'note', content: prependNumbering(x.content, x.clues.numbering) })
           used.add(j)

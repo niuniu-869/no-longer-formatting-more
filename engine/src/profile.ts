@@ -129,6 +129,8 @@ export type Check =
   | { metric: 'text'; of: PartName; pattern: string }
   /** 图表附属部位相对主体或同伴部位的上下顺序（如表题在表上方、图注在图题下方）。 */
   | { metric: 'order'; of: PartName; relation: 'above' | 'below'; anchor: PartName }
+  /** 标题序号与题名之间的分隔空白宽度（如空一个汉字符 = 1em）。 */
+  | { metric: 'separator'; of: PartName; target: number; tol: number }
   /**
    * 不量：这一项看得出是什么，但量法和它说的对不上（档案作者写明不查的）。why 写原因，结果记“没量”。
    * 没写 check 的项检查时会按部位和属性推一个默认量法（check/defaults.ts），要它不量就写这一条。
@@ -227,6 +229,7 @@ const CheckSchema: z.ZodType<Check> = z.discriminatedUnion('metric', [
   z.object({ metric: z.literal('starts-page'), of: PartSchema, target: z.enum(['odd', 'any']) }),
   z.object({ metric: z.literal('text'), of: PartSchema, pattern: z.string().min(1) }),
   z.object({ metric: z.literal('order'), of: PartSchema, relation: z.enum(['above', 'below']), anchor: PartSchema }),
+  z.object({ metric: z.literal('separator'), of: PartSchema, target: num, tol: num }),
   z.object({ metric: z.literal('none'), why: z.string().min(1) }),
 ])
 const ItemSchema: z.ZodType<FormatItem> = z.object({

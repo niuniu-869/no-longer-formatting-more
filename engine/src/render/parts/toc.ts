@@ -26,6 +26,8 @@ export interface TocLevel {
   latin?: string
   size: number
   bold: boolean
+  /** 本级目录行距（仅当与通用目录行距不同时设置），pt。 */
+  pitch?: number
   /** 左缩进，pt。 */
   indent: number
   /** 编号和题名之间的空白，pt（中文目录、英文目录）。 */
@@ -67,12 +69,26 @@ export function resolveToc(profile: Profile, spec: LayoutSpec): TocStyle {
   const lvl = (prop: Parameters<typeof findItem>[2], level: number) => findItem(profile, '目录', prop, { level }) ?? findItem(profile, '目录', prop)
   const depthIt = findItem(profile, '目录', '数量')
   const depth = typeof depthIt?.value === 'number' ? Math.min(4, Math.max(1, depthIt.value)) : 3
-  const pitchIt = findItem(profile, '目录', '行距')
+  const rawPitchIt = findItem(profile, '目录', '行距')
+  const levelPitches = ([1, 2, 3, 4] as const)
+    .map((l) => findItem(profile, '目录', '行距', { level: l }))
+    .filter((x): x is NonNullable<typeof x> => !!x && itemPt(x) !== undefined)
+  const specLevelPitch = levelPitches.find((x) => x.source.kind !== 'default')
+  // 若目录行距是按级（level 1/2/3）从规范拆出的，优先用规范的分级行距，不被 generic-cn 的默认 18pt 压住
+  const pitchIt = rawPitchIt && (rawPitchIt.source.kind !== 'default' || !specLevelPitch) ? rawPitchIt : (specLevelPitch ?? rawPitchIt)
   const pitch = (pitchIt ? itemPt(pitchIt) : undefined) ?? body.pitch
   const firstIt = findItem(profile, '目录', '位置')
   const first = firstIt ? itemPt(firstIt) : undefined
+  const h1TocGapIt = findItem(profile, '目录', '段前', { pair: { from: '一级标题', to: '目录' } }) ?? findItem(profile, '一级标题', '段后', { pair: { from: '一级标题', to: '目录' } })
+  const h1TocGap = (h1TocGapIt ? itemPt(h1TocGapIt) : undefined) ?? spec.gaps.find((g) => g.from === '一级标题' && g.to === '目录')?.value
+  // 若档案有非默认的一级标题→目录实测/规范间距（如 sample.gap.h1-toc），而 目录/位置 不是显式规范（default 或由多页目录第2页误采/几何修复出的 sample），优先用真实间距
+  const preferGap = h1TocGap !== undefined && (!firstIt || (firstIt.source.kind !== 'spec' && h1TocGapIt?.source.kind !== 'default'))
   // 第一条的位置是相对纸张上沿的；目录标题同章标题，排在章标题的位置上，所以换算成标题到第一条的距离
-  const firstGap = first !== undefined && h1?.position !== undefined ? first - h1.position : (spec.gaps.find((g) => g.from === '一级标题' && g.to === '正文')?.value ?? pitch)
+  const firstGap = preferGap
+    ? h1TocGap!
+    : first !== undefined && h1?.position !== undefined
+      ? first - h1.position
+      : (h1TocGap ?? spec.gaps.find((g) => g.from === '一级标题' && g.to === '正文')?.value ?? pitch)
   const l1It = findItem(profile, '目录', '段前', { level: 1, pair: { from: '目录', to: '目录' } })
   const l1Gap = (l1It ? itemPt(l1It) : undefined) ?? pitch
   const levels: TocStyle['levels'] = {}
@@ -88,11 +104,14 @@ export function resolveToc(profile: Profile, spec: LayoutSpec): TocStyle {
     const sepIt = lvl('分隔符', l)
     const sep = (sepIt ? itemIndentPt(sepIt, size) : undefined) ?? size
     const sepEnIt = findItem(profile, '英文目录', '分隔符', { level: l })
+    const lvPitchIt = findItem(profile, '目录', '行距', { level: l })
+    const lvPitch = lvPitchIt ? itemPt(lvPitchIt) : undefined
     levels[l] = {
       cjk: font.value,
       ...(typeof latin?.value === 'string' ? { latin: latin.value } : {}),
       size,
       bold: lvl('加粗', l)?.value === true,
+      ...(lvPitch !== undefined && Math.abs(lvPitch - pitch) > 0.05 ? { pitch: lvPitch } : {}),
       indent: (indentIt ? itemIndentPt(indentIt, size) : undefined) ?? 0,
       sep,
       sepEn: (sepEnIt ? itemIndentPt(sepEnIt, size) : undefined) ?? sep,
@@ -159,8 +178,9 @@ export function tocCss(style: TocStyle, p: TocParams, fonts: FontTable): string 
   ]
   for (const [k, lv] of Object.entries(style.levels)) {
     const c = `.toc-l${k}`
+    const lhRule = lv.pitch !== undefined ? `;line-height:${Math.round(lv.pitch * U)}px` : ''
     rules.push(
-      `${both(c)}{padding-left:${lv.indent * U}px}`,
+      `${both(c)}{padding-left:${lv.indent * U}px${lhRule}}`,
       `${both(`${c} .toc-x`)}{font-family:${faces.stack(lv.cjk, lv.latin)};font-size:${lv.size * U}px;font-weight:${lv.bold ? 700 : 400}}`,
       `.p-toc${c} .sep{width:${lv.sep * U}px}`,
       `.p-tocen${c} .sep{width:${lv.sepEn * U}px}`,

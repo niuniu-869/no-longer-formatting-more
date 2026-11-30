@@ -243,6 +243,23 @@ export function planCover(doc: Doc, profile: Profile, paper: { width: number; he
     }
     const docCovering = (key: DeclKey) =>
       fromDoc.find((x) => !usedDoc.has(x) && (x.key === key || bodyKeysOf(x).includes(key)))
+    // 若已有自定义 declaration.html，直接排自定义声明页，绝不提前发出“原稿里没有…没排”的误导告警
+    const customDeclHtml = custom(['declaration', '声明页'])
+    if (customDeclHtml !== undefined) {
+      if (fromDoc.length) {
+        plan.leftOut.push(...leftOutOf(fromDoc.flatMap((d) => d.parts), '声明页按自定义版面排，原稿的声明块不重复排'))
+      }
+      const chunks = splitCustomDeclarationPages(customDeclHtml)
+      chunks.forEach((chunk, idx) => {
+        const page = plan.pages
+        plan.customPages.set(page, wrapCustomPage(chunk))
+        plan.pageParts.push(synthetic('declaration', `~decl-${idx + 1}`))
+        plan.pageNames.push(chunks.length > 1 ? `声明页（${idx + 1}）` : '声明页')
+        plan.odd.push(oddOf('声明页'))
+        plan.pages++
+      })
+      return
+    }
     const skippedTitleOnly: string[] = []
     for (const key of want) {
       if (emittedKeys.has(key)) continue
@@ -305,23 +322,7 @@ export function planCover(doc: Doc, profile: Profile, paper: { width: number; he
     }
     if (generated.length)
       plan.warnings.push(fromDoc.length ? `原稿里没有${generated.join('、')}，用了学校模板的文字` : `原稿里没有声明页，用了学校模板的文字（${generated.join('、')}）`)
-    // 每页排几份（声明页/数量）：同一页上后面的声明接在前一份后面；若有自定义 declaration.html 则按页切分逐页排
-    const customDeclHtml = custom(['declaration', '声明页'])
-    if (customDeclHtml !== undefined) {
-      if (fromDoc.length) {
-        plan.leftOut.push(...leftOutOf(fromDoc.flatMap((d) => d.parts), '声明页按自定义版面排，原稿的声明块不重复排'))
-      }
-      const chunks = splitCustomDeclarationPages(customDeclHtml)
-      chunks.forEach((chunk, idx) => {
-        const page = plan.pages
-        plan.customPages.set(page, wrapCustomPage(chunk))
-        plan.pageParts.push(synthetic('declaration', `~decl-${idx + 1}`))
-        plan.pageNames.push(chunks.length > 1 ? `声明页（${idx + 1}）` : '声明页')
-        plan.odd.push(oddOf('声明页'))
-        plan.pages++
-      })
-      return
-    }
+    // 每页排几份（声明页/数量）：同一页上后面的声明接在前一份后面
     const per = declPerPage(profile)
     for (let k = 0; k < list.length; k += per) {
       const page = plan.pages

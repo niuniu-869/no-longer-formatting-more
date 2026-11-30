@@ -71,8 +71,11 @@ export function resolveCheck(it: FormatItem, profile: Profile): ResolvedCheck {
   const of = it.part
   const prop = it.prop
   if (CONTENT_PROPS.has(prop)) return none('内容性的规则，检查器量不出来，要人看')
-  // 纸张大小：按纸型的宽高量每一页（同内置档案）
+  // 纸张大小：只对正文/内页按纸型宽高量每一页；封面/封皮/印制用纸（如 A3 封皮）不拿去校验正文内页
   if (of === '纸张' && prop === '纸张大小') {
+    if (it.slot && !/^(body|main|content|inner|内页|正文)$/i.test(it.slot)) {
+      return none(`这一项只管封面或印制用纸（${it.slot}），不拿它校验正文内页纸张`)
+    }
     const paper = typeof it.value === 'string' ? PAPER[it.value] : undefined
     return paper ? dflt({ metric: 'paper', target: { width: paper.width, height: paper.height }, tol: 0.1 }) : none('纸型认不出')
   }
@@ -169,10 +172,26 @@ export function resolveCheck(it: FormatItem, profile: Profile): ResolvedCheck {
       if (of === '表格' && it.level !== undefined && it.level <= 3) return dflt({ metric: 'rule-thickness', of, target: len, tol: DEFAULT_TOL })
       return none(`“${of}”的这种线检查器没有量法`)
     case '起始规则':
-      if (of !== '一级标题') return none('起始规则检查器只量章标题从哪一页开始')
+      if (of !== '一级标题' && !TITLE_PARTS.has(of)) return none('起始规则检查器只量章标题和独立部分从哪一页开始')
       if (it.value === 'odd-page' || it.value === 'odd') return dflt({ metric: 'starts-page', of, target: 'odd' })
       if (it.value === 'page' || it.value === 'new-page' || it.value === 'any') return dflt({ metric: 'starts-page', of, target: 'any' })
       return none('起始规则的写法认不出')
+    case '分隔符': {
+      if (of === '一级标题' || of === '二级标题' || of === '三级标题' || of === '四级标题' || of === '图题' || of === '表题') {
+        const size = partSize(profile, it)
+        let pt = size !== undefined ? itemIndentPt(it, size) : itemPt(it)
+        if (pt === undefined && size !== undefined) {
+          const desc = `${String(it.value ?? '')} ${it.say ?? ''}`
+          if (/空\s*(?:一|1)\s*个?\s*(?:汉字符|全角|汉字|字)/.test(desc)) pt = size
+          else if (/空\s*(?:二|两|2)\s*个?\s*(?:汉字符|全角|汉字|字)/.test(desc)) pt = 2 * size
+          else if (/空\s*(?:半|0\.5)\s*个?\s*(?:汉字符|汉字|字)|空\s*(?:一|1)\s*个?\s*(?:半角|英文)?(?:空格|字符|格)/.test(desc)) pt = 0.5 * size
+        }
+        if (pt !== undefined && pt >= 0) {
+          return dflt({ metric: 'separator', of, target: pt, tol: Math.max(1.0, Math.round(pt * 0.3 * 100) / 100) })
+        }
+      }
+      return none(`“${prop}”这种属性检查器没有量法，要人看`)
+    }
     default:
       return none(`“${prop}”这种属性检查器没有量法，要人看`)
   }
